@@ -140,6 +140,44 @@ Column references support three kinds of segments joined by `.`:
 
 Aliases in `AS` clauses follow the same rule — wrap them in backticks when they contain non-identifier characters (`` AS `Kód objednávky` ``). The tokenizer strips the outer backticks so the alias appears verbatim in the result set.
 
+### Nested aliases (output paths)
+
+An alias uses the same path syntax to say **where** the value goes in the result row. An
+unquoted dot nests it, and a trailing `[]` makes it a list:
+
+```sql
+SELECT
+    code AS product.code,
+    name AS product.name,
+    COLLECT_OBJECT(code, size) AS VARIANTS.VARIANT[]
+FROM ...
+GROUP BY pairCode
+```
+
+```json
+{
+    "product": {"code": "386729", "name": "Towel"},
+    "VARIANTS": {"VARIANT": [{"code": "386729", "size": "30x50cm"}, {"code": "386730", "size": "50x90cm"}]}
+}
+```
+
+- **Reads back the same way** — what `AS VARIANTS.VARIANT[]` writes, the column reference
+  `VARIANTS.VARIANT[]` reads. Exported to XML it is `<VARIANTS><VARIANT>…</VARIANT><VARIANT>…</VARIANT></VARIANTS>`
+  (see [Into](#13-into)).
+- **`[]`** is allowed only at the end. A list stays as it is, `NULL` becomes an empty list, and
+  any other value becomes a list with one item.
+- **Backticks keep the alias a literal key** — `` AS `a.b` `` is the key `a.b`, `` AS `a.b`.c ``
+  nests `c` under the key `a.b`. Aliases in single or double quotes are literal too.
+- **Only aliases nest.** Selected columns keep their names (`SELECT info.code` still yields the key
+  `info.code`), and so do source columns whose name contains a dot.
+- **The rest of the query sees the alias as written.** `HAVING`, `ORDER BY`, `DISTINCT` and
+  `EXCLUDE` work with the flat row (`ORDER BY product.code`); the value is nested in the finished
+  row.
+- **Overlapping places are an error** — `AS a` next to `AS a.b`, or a path that runs into a
+  column of `SELECT *`, throws (`AliasException` / `SelectException`). Paths that share a prefix
+  (`AS a.b`, `AS a.c`) merge into one object.
+- Inner aliases of `COLLECT_OBJECT` nest inside each object the same way.
+
 **Example:**
 
 ```sql
@@ -956,6 +994,85 @@ Notes:
 - Export is performed by result provider method `->execute()->into(...)`.
 - Existing target files are not overwritten (`FileAlreadyExistsException`).
 - Missing output directories are created recursively.
+- JSON and NDJSON keep nested values as JSON objects and arrays. CSV, XLSX and ODS write a
+  nested value as JSON text in its cell (see [Nested values in CSV](#nested-values-in-csv)).
+
+### Nested values in CSV
+
+CSV writes a nested value (an object or a list) as JSON text in one cell; it does not split it
+into columns. The columns are the top-level keys of the first row, so a nested alias gives one
+column named after its first segment:
+
+```sql
+SELECT
+    name,
+    COLLECT_OBJECT(code, size) AS VARIANTS.VARIANT[]
+FROM csv(products.csv, delimiter: ";")
+GROUP BY pairCode
+INTO csv(exports/products.csv)
+```
+
+```
+name,VARIANTS
+"Velúrový uterák JESSI","{""VARIANT"":[{""code"":""386729"",""size"":""30x50cm""},{""code"":""386730"",""size"":""50x90cm""}]}"
+```
+
+- For the list itself in the cell, use an alias without a dot: `AS variants` writes
+  `[{"code":"386729","size":"30x50cm"},…]`.
+- For a column named with a dot, put the alias in backticks: `` AS `variants.variant` `` is the
+  column `variants.variant`.
+- Scalar paths share one cell too: `code AS product.code, name AS product.name` is the column
+  `product` with `{"code":…,"name":…}`.
+
+XLSX and ODS write nested values the same way.
+
+### Nested values in XML
+
+XML writes nested values as elements, the reverse of how `xml(...)` reads them:
+
+- an object is an element with child elements;
+- a list repeats its element once per item, so `AS VARIANTS.VARIANT[]` writes
+  `<VARIANTS><VARIANT>…</VARIANT><VARIANT>…</VARIANT></VARIANTS>`; an empty list writes no element;
+- `@attributes` holds attributes and `value` is the text next to them:
+  `code AS @attributes.id` puts `id="…"` on the row element, and
+  `price AS price.value, currency AS price.@attributes.currency` writes `<price currency="CZK">100</price>`;
+- a scalar is text, `NULL` an empty element.
+
+```sql
+SELECT
+    name,
+    COLLECT_OBJECT(
+        code,
+        `stock:Horný sklad` AS stock
+        ORDER BY `stock:Horný sklad` DESC
+    ) AS VARIANTS.VARIANT[]
+FROM csv(products.csv, delimiter: ";")
+GROUP BY pairCode
+INTO xml(exports/products.xml).SHOP.ITEM
+```
+
+```xml
+<SHOP>
+ <ITEM>
+  <name>Velúrový uterák JESSI</name>
+  <VARIANTS>
+   <VARIANT>
+    <code>386730</code>
+    <stock>12</stock>
+   </VARIANT>
+   <VARIANT>
+    <code>386729</code>
+    <stock>5</stock>
+   </VARIANT>
+  </VARIANTS>
+ </ITEM>
+</SHOP>
+```
+
+Element and attribute names must be valid XML names. A name that is not one is rewritten: each
+character that may not appear in a name (space, `:`, `/`, …) becomes `_`, diacritics stay, and
+`field_` is prepended when the name does not start with a letter or `_`
+(`` `stock:Horný sklad` `` → `<stock_Horný_sklad>`). Use aliases for exact names.
 
 ## 14. Describe
 

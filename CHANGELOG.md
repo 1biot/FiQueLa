@@ -1,5 +1,61 @@
 # Changelog
 
+## [3.6.0]
+
+> A SELECT alias with a dot nests the value in the result row (`AS VARIANTS.VARIANT[]`), and
+> `INTO xml(...)` writes nested values as elements instead of JSON text, with valid element
+> names.
+
+### Added
+
+- **Nested aliases.** An unquoted dot in a SELECT alias nests the value in the result row,
+  and a trailing `[]` makes it a list: `COLLECT_OBJECT(code, size) AS VARIANTS.VARIANT[]`
+  yields `['VARIANTS' => ['VARIANT' => [['code' => …, 'size' => …], …]]]`, in FQL, the
+  fluent API (`->as('VARIANTS.VARIANT[]')`) and inner `COLLECT_OBJECT` aliases. The same path
+  reads the value back (`SELECT VARIANTS.VARIANT[] FROM xml(…)`). A list stays as it is,
+  `NULL` becomes `[]`, any other value a one-item list. `HAVING`, `ORDER BY`, `DISTINCT` and
+  `EXCLUDE` still see the alias as written; the value is nested in the finished row, so
+  `fetchAll()` and every `INTO` format get the nested row. Backticks keep a literal key
+  (`` AS `a.b` `` is the key `a.b`, `` AS `a.b`.c `` nests `c` under `a.b`); FqlPrinter and
+  the formatter keep those backticks. Overlapping places throw: `AS a` next to `AS a.b`
+  (`AliasException` when the query is built), or a path that runs into a column of
+  `SELECT *` (`SelectException` per row). An invalid path (`a[].b`, `a..b`, `a.*`) throws
+  `AliasException` (`Invalid alias "a[].b": [] is allowed only at the end`). New
+  `Sql\Support\AliasPath`.
+- **XML attributes and text from aliases.** `@attributes` holds attributes and `value` the
+  text next to them: `code AS @attributes.id` puts `id="…"` on the row element, and
+  `price AS price.value, currency AS price.@attributes.currency` writes
+  `<price currency="CZK">100</price>` — the shape `xml(...)` reads.
+
+### Changed
+
+- **`INTO xml(...)` writes nested values as elements.** An array was written as JSON text in
+  one element (`<variants.variant__>[{&quot;code&quot;…}]</variants.variant__>`). Now an
+  associative array is an element with child elements, a list repeats its element once per
+  item (an empty list writes no element), `@attributes` and `value` become attributes and
+  text — the reverse of how `xml(...)` reads a file, so an exported file reads back with the
+  same paths. The JSON, NDJSON, CSV, XLSX and ODS writers are unchanged (CSV and spreadsheets
+  keep a nested value as JSON text in the cell).
+- **Unquoted aliases with a dot or `[]` are paths.** `AS a.b` gave the flat key `a.b`; it is
+  nested now. Write `` AS `a.b` `` for the flat key. Selected columns without an alias keep
+  their names (`SELECT info.code` still yields `info.code`), and so do source columns whose
+  name contains a dot. In CSV, XLSX and ODS a nested alias is one column named after its first
+  segment, with the nested value as JSON: `AS variants.variant[]` was the column
+  `variants.variant[]` holding `[{…}]`, now it is the column `variants` holding
+  `{"variant":[{…}]}`. Use `AS variants` for the list itself, or backticks for the old name.
+- **Aggregate aliases lose their backticks in the result key**, as expression aliases already
+  did: fluent `->sum('price')->as('`a b`')` yields `a b`, not `` `a b` ``.
+
+### Fixed
+
+- **Invalid XML element names.** `INTO xml(...)` turned each byte of a multi-byte character
+  into `_` and kept `:`, so `` `stock:Horný sklad` `` became `<stock:Horn___sklad>` — a
+  namespace prefix that is never declared, which namespace-aware parsers reject
+  (`Namespace prefix stock on Horn___sklad is not defined`). Names now follow XML 1.0: letters
+  with diacritics stay, every character that may not appear in a name (space, `:`, `/`, …)
+  becomes `_`, and `field_` is prepended when the name does not start with a letter or `_`
+  (`<stock_Horný_sklad>`). Attribute names follow the same rules.
+
 ## [3.5.1]
 
 > Fixes functions, `CASE`, arithmetic, `GROUP BY` and `ORDER BY` over a backticked column

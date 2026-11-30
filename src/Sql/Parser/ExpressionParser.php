@@ -17,6 +17,7 @@ use FQL\Sql\Ast\Expression\MatchAgainstNode;
 use FQL\Sql\Ast\Expression\StarNode;
 use FQL\Sql\Ast\Expression\WhenBranchNode;
 use FQL\Sql\Ast\Node\OrderByItemNode;
+use FQL\Sql\Support\AliasPath;
 use FQL\Sql\Token\Span;
 use FQL\Sql\Token\Token;
 use FQL\Sql\Token\TokenStream;
@@ -342,7 +343,7 @@ final class ExpressionParser
                 throw ParseException::context($aliasTok, 'expected COLLECT_OBJECT alias identifier');
             }
             $stream->consume();
-            $alias = IdentifierHelper::stripOuterBackticks($aliasTok->value);
+            $alias = AliasPath::unquote($aliasTok->value);
         }
         return ['expression' => $expression, 'alias' => $alias];
     }

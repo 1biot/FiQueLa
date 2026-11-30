@@ -6,6 +6,7 @@ use FQL\Sql\Ast\Expression\ColumnReferenceNode;
 use FQL\Sql\Ast\Expression\ExpressionNode;
 use FQL\Sql\Ast\Expression\StarNode;
 use FQL\Sql\Ast\Node\SelectFieldNode;
+use FQL\Sql\Support\AliasPath;
 use FQL\Sql\Token\Span;
 use FQL\Sql\Token\Token;
 use FQL\Sql\Token\TokenStream;
@@ -77,7 +78,7 @@ final class SelectClauseParser
             $alias = null;
             if ($stream->consumeIf(TokenType::KEYWORD_AS) !== null) {
                 $aliasToken = $stream->expect(TokenType::IDENTIFIER, TokenType::IDENTIFIER_QUOTED);
-                $alias = IdentifierHelper::stripOuterBackticks($aliasToken->value);
+                $alias = AliasPath::unquote($aliasToken->value);
             }
 
             $fields[] = new SelectFieldNode(

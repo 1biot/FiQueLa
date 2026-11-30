@@ -33,7 +33,13 @@ final class Lexical
             throw new UnprintableNodeException('An empty identifier cannot be written', self::astNode($node));
         }
         $token = self::singleToken($name);
-        if ($token !== null && $token->type === TokenType::IDENTIFIER && $token->value === $name) {
+        if (
+            $token !== null
+            && $token->isAnyOf(TokenType::IDENTIFIER, TokenType::IDENTIFIER_QUOTED)
+            && $token->value === $name
+        ) {
+            // Bare, or a SELECT alias whose backticks keep a dot or `[]` literal
+            // (`` `a.b` ``, `` `a.b`.c ``) and must survive the round trip.
             return $name;
         }
         if (str_contains($name, '`')) {

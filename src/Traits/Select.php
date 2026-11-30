@@ -161,6 +161,8 @@ trait Select
             throw new Exception\AliasException(sprintf('"%s" already defined', $alias));
         }
 
+        $this->assertOutputPathFree($alias, true, (string) $last);
+
         $data = $this->selectedFields[$last];
         unset($this->selectedFields[$last]);
 
@@ -862,6 +864,7 @@ trait Select
 
         $compiler = new ExpressionCompiler();
         $resolved = [];
+        /** @var array<string, non-empty-list<string>> $seenKeys */
         $seenKeys = [];
         foreach ($node->selectItems as $item) {
             $rendered = $compiler->renderExpression($item['expression']);
@@ -876,7 +879,17 @@ trait Select
                     sprintf('COLLECT_OBJECT alias/key collision: "%s"', $key)
                 );
             }
-            $seenKeys[$key] = true;
+            $segments = Sql\Support\AliasPath::segmentsOf($key, $item['alias'] !== null);
+            foreach ($seenKeys as $seenKey => $seenSegments) {
+                if (Sql\Support\AliasPath::collides($segments, $seenSegments)) {
+                    throw new Exception\AliasException(sprintf(
+                        'COLLECT_OBJECT: "%s" and "%s" overlap in the object',
+                        $seenKey,
+                        $key
+                    ));
+                }
+            }
+            $seenKeys[$key] = $segments;
             $resolved[] = ['key' => $key, 'expression' => $item['expression']];
         }
         return $resolved;
@@ -907,6 +920,8 @@ trait Select
             throw new Exception\SelectException(sprintf('Field "%s" already defined', $key));
         }
 
+        $this->assertOutputPathFree($key, $alias !== null);
+
         if (
             $expression === null
             && $aggregate === null
@@ -922,6 +937,42 @@ trait Select
             'expression' => $expression,
             'aggregate' => $aggregate,
         ];
+    }
+
+    /**
+     * An alias with an unquoted dot or a trailing `[]` is an output path
+     * ({@see Sql\Support\AliasPath}). Rejects an invalid path and a field whose
+     * place in the result row overlaps another one (`AS a` next to `AS a.b`).
+     * Wildcards are checked per row, when their keys are known.
+     *
+     * @throws Exception\AliasException
+     */
+    private function assertOutputPathFree(string $key, bool $isAlias, ?string $ignoreKey = null): void
+    {
+        if ($key === Interface\Query::SELECT_ALL || str_ends_with($key, '.*')) {
+            return;
+        }
+
+        $segments = Sql\Support\AliasPath::segmentsOf($key, $isAlias);
+        foreach ($this->selectedFields as $existingKey => $data) {
+            $existingKey = (string) $existingKey;
+            if (
+                $existingKey === $ignoreKey
+                || $existingKey === Interface\Query::SELECT_ALL
+                || str_ends_with($data['originField'], '.*')
+            ) {
+                continue;
+            }
+
+            $existing = Sql\Support\AliasPath::segmentsOf($existingKey, $data['alias']);
+            if (Sql\Support\AliasPath::collides($segments, $existing)) {
+                throw new Exception\AliasException(sprintf(
+                    '"%s" and "%s" overlap in the result row',
+                    $existingKey,
+                    $key
+                ));
+            }
+        }
     }
 
     private function selectToString(): string
