@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.6.1]
+
+> Removes the local documentation. The documentation lives only at
+> [docs.fiquela.io](https://docs.fiquela.io).
+
+### Removed
+
+- **Local documentation in `docs/`.** The Markdown guides (opening files, fluent API, FQL,
+  fetching data, query life cycle, inspection and benchmarking, editing queries) and the API
+  reference are removed from the repository and from the Composer package. They duplicated
+  the online documentation, which the README already links to. No code changes.
+
 ## [3.6.0]
 
 > A SELECT alias with a dot nests the value in the result row (`AS VARIANTS.VARIANT[]`), and
