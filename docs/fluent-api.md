@@ -49,6 +49,16 @@ The `as()` method is context-aware — it aliases the last operation depending o
 $query->select('id')->as('clientId');
 ```
 
+An alias with an unquoted dot nests the value in the result row, and a trailing `[]` makes it a
+list. Backticks keep a literal key. See
+[Nested aliases](file-query-language.md#nested-aliases-output-paths) for the rules.
+
+```php
+$query->select('code')->as('product.code')      // ['product' => ['code' => …]]
+    ->select('tag')->as('product.tags[]')        // ['product' => [… 'tags' => [tag]]]
+    ->select('pairCode')->as('`pair.code`');      // ['pair.code' => …]
+```
+
 Using `DISTINCT` will remove duplicate values from the selected fields.
 
 ```php
@@ -878,6 +888,9 @@ Provider::fromFile('data.csv')
     ->execute()
     ->into('json(exports/products.json).root.items');
 ```
+
+XML writes nested values (objects, lists, `@attributes`) as elements. See
+[Nested values in XML](file-query-language.md#nested-values-in-xml).
 
 ## 12. Describe
 

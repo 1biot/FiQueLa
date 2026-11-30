@@ -1162,7 +1162,7 @@ Writes CSV with native `fopen` + `fputcsv` — no library wrapper. FileQuery par
 
 _public_ **__construct(**_FileQuery_ `$fileQuery`**)**
 
-_public_ **write(**_array_ `$row`**):** `void`
+_public_ **write(**_array_ `$row`**):** `void` — the first row's keys are the header. A nested value (object or list) is written as JSON text in its cell, not split into columns.
 
 _public_ **close():** `void`
 
@@ -1198,7 +1198,11 @@ _public_ **getFileQuery():** `FileQuery` — returns `*` as default query.
 
 _public_ **__construct(**_FileQuery_ `$fileQuery`**)**
 
-_public_ **write(**_array_ `$row`**):** `void`
+_public_ **write(**_array_ `$row`**):** `void` — writes nested values as elements, the reverse of
+`XmlProvider`: an associative array is an element with children, a list repeats its element once
+per item (an empty list writes nothing), `@attributes` holds attributes, `value` next to
+`@attributes` is text. Invalid XML names are rewritten (`:`, spaces → `_`; `field_` prefix when the
+name does not start with a letter or `_`).
 
 _public_ **close():** `void` — query defines `ROOT.ROW` element names. Defaults to `rows.row`.
 
@@ -1792,7 +1796,21 @@ Char-level comma splitter that respects parentheses, brackets, and single/double
 
 _public static_ **split(**_string_ `...$fields`**):** `string[]`
 
-_public static_ **splitAlias(**_string_ `$spec`**):** `array{field: string, alias: ?string}`
+_public static_ **splitAlias(**_string_ `$spec`**):** `array{field: string, alias: ?string}` — outer backticks of the alias are stripped unless they keep a dot or `[]` literal.
+
+`FQL\Sql\Support\AliasPath` _(final, readonly properties `list<string> $segments`, `bool $list`)_
+
+A SELECT alias read as an output path (`AS VARIANTS.VARIANT[]` → segments `VARIANTS`, `VARIANT`, list).
+
+_public static_ **parse(**_string_ `$alias`**):** `?AliasPath` — null for a plain key (one segment without `[]`, a backticked or quoted alias); throws `AliasException` for an invalid path (`a[].b`, `a..b`, `a.*`).
+
+_public static_ **segmentsOf(**_string_ `$key`**,** _bool_ `$isAlias`**):** `list<string>` — the output place of a SELECT key.
+
+_public static_ **collides(**_list<string>_ `$first`**,** _list<string>_ `$second`**):** `bool` — whether one place is the other or lies inside it.
+
+_public static_ **unquote(**_string_ `$alias`**):** `string` — strips outer backticks unless they keep a dot or `[]` literal.
+
+_public static_ **toList(**_mixed_ `$value`**):** `list<mixed>` — the value of a path ending in `[]`.
 
 `FQL\Sql\Support\ConditionStringParser`
 

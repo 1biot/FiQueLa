@@ -651,6 +651,11 @@ class Stream extends ResultsProvider implements Aggregable
      */
     private function applyUnions(\Traversable $stream): \Traversable
     {
+        // Every phase before this one (HAVING, ORDER BY, DISTINCT, EXCLUDE) works on
+        // the flat row; path aliases nest only in the finished row. Union rows come
+        // from their own stream and are already nested.
+        $stream = $this->applyOutputPaths($stream);
+
         if ($this->unions === []) {
             yield from $stream;
             return;
@@ -780,7 +785,7 @@ class Stream extends ResultsProvider implements Aggregable
             } elseif (($fieldData['aggregate'] ?? null) !== null) {
                 // Aggregate placeholder — finalized in the grouping phase
                 // (see applyAggregations) and re-entered here afterwards.
-                $result[$finalField] = $item[$finalField] ?? null;
+                $result[$fieldName] = $item[$finalField] ?? null;
                 continue;
             } elseif (($fieldData['expression'] ?? null) !== null) {
                 // Expression-backed SELECT field — evaluate against the row.
@@ -808,6 +813,117 @@ class Stream extends ResultsProvider implements Aggregable
         }
 
         return $result;
+    }
+
+    /** @var array<string, \FQL\Sql\Support\AliasPath>|null keyed by the flat output key */
+    private ?array $outputPaths = null;
+
+    /**
+     * SELECT aliases that are output paths (`AS VARIANTS.VARIANT[]`), keyed by the
+     * flat key the row carries through the pipeline.
+     *
+     * @return array<string, \FQL\Sql\Support\AliasPath>
+     */
+    private function outputPaths(): array
+    {
+        if ($this->outputPaths !== null) {
+            return $this->outputPaths;
+        }
+
+        $paths = [];
+        foreach ($this->selectedFields as $finalField => $fieldData) {
+            if (!$fieldData['alias']) {
+                continue;
+            }
+            $path = \FQL\Sql\Support\AliasPath::parse((string) $finalField);
+            if ($path !== null) {
+                $paths[$this->outputName((string) $finalField)] = $path;
+            }
+        }
+
+        return $this->outputPaths = $paths;
+    }
+
+    /**
+     * @param \Traversable<StreamProviderArrayIteratorValue> $stream
+     * @return \Traversable<StreamProviderArrayIteratorValue>
+     */
+    private function applyOutputPaths(\Traversable $stream): \Traversable
+    {
+        if ($this->outputPaths() === []) {
+            return $stream;
+        }
+
+        return (function () use ($stream): \Generator {
+            foreach ($stream as $row) {
+                yield $this->nestOutputPaths($row);
+            }
+        })();
+    }
+
+    /**
+     * Moves each path-alias value from its flat key into the nested place, keeping
+     * the column order (the nested value takes the place of its first segment).
+     *
+     * @param array<int|string, mixed> $row
+     * @return array<int|string, mixed>
+     * @throws Exception\SelectException when a path runs into another value
+     */
+    private function nestOutputPaths(array $row): array
+    {
+        $paths = $this->outputPaths();
+        $result = [];
+        foreach ($row as $key => $value) {
+            $path = $paths[$key] ?? null;
+            if ($path === null) {
+                if (array_key_exists($key, $result)) {
+                    throw $this->outputPathConflict((string) $key);
+                }
+                $result[$key] = $value;
+                continue;
+            }
+
+            $target = &$result;
+            $last = count($path->segments) - 1;
+            foreach ($path->segments as $index => $segment) {
+                if ($index === $last) {
+                    if (array_key_exists($segment, $target)) {
+                        unset($target);
+                        throw $this->outputPathConflict((string) $key);
+                    }
+                    $target[$segment] = $path->list ? \FQL\Sql\Support\AliasPath::toList($value) : $value;
+                    break;
+                }
+
+                if (!array_key_exists($segment, $target)) {
+                    $target[$segment] = [];
+                } elseif (!$this->isObjectValue($target[$segment])) {
+                    unset($target);
+                    throw $this->outputPathConflict((string) $key);
+                }
+                $target = &$target[$segment];
+            }
+            unset($target);
+        }
+
+        return $result;
+    }
+
+    /**
+     * A path can only continue into an object (an associative array, or `[]`).
+     */
+    private function isObjectValue(mixed $value): bool
+    {
+        return is_array($value) && ($value === [] || !array_is_list($value));
+    }
+
+    private function outputPathConflict(string $key): Exception\SelectException
+    {
+        return new Exception\SelectException(sprintf(
+            'Alias "%s" overlaps another field in the result row. '
+            . 'Use another alias, or backticks for a literal key.',
+            $key
+        ));
     }
 
     private ?\FQL\Sql\Runtime\ExpressionEvaluator $expressionEvaluator = null;

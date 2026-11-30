@@ -164,10 +164,9 @@ final class FieldListSplitter
 
         $field = trim(substr($spec, 0, $asPos));
         $alias = trim(substr($spec, $asPos + 3));
-        // Strip backticks from the alias for consistent lookup keys.
-        if (strlen($alias) >= 2 && $alias[0] === '`' && $alias[-1] === '`') {
-            $alias = substr($alias, 1, -1);
-        }
+        // Strip backticks from the alias for consistent lookup keys, unless they keep
+        // a dot or `[]` literal (see AliasPath).
+        $alias = AliasPath::unquote($alias);
         if ($field === '' || $alias === '') {
             return ['field' => trim($spec), 'alias' => null];
         }

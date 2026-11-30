@@ -5,8 +5,36 @@ namespace FQL\Stream\Writers;
 use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
 
+/**
+ * Writes rows as XML elements, the reverse of how {@see \FQL\Stream\XmlProvider}
+ * reads them:
+ *
+ * - an associative array is an element with child elements;
+ * - a list repeats its element once per item (`['VARIANT' => [a, b]]` is
+ *   `<VARIANT>a</VARIANT><VARIANT>b</VARIANT>`); an empty list writes nothing;
+ * - `@attributes` (an associative array) holds the element's attributes;
+ * - `value` is the element's text when it sits only next to `@attributes`;
+ * - a scalar is text, `null` an empty element.
+ *
+ * Names that are not valid XML names are rewritten: every character that may not
+ * appear in a name (space, `:`, `/`, …) becomes `_` (diacritics stay), and `field_`
+ * is prepended when the name does not start with a letter or `_`. Use aliases for
+ * exact names.
+ */
 class XmlWriter implements Writer
 {
+    private const ATTRIBUTES_KEY = '@attributes';
+    private const VALUE_KEY = 'value';
+    private const LIST_ITEM_ELEMENT = 'item';
+
+    /** XML 1.0 NameStartChar without `:` (regex character-class body, /u). */
+    private const NAME_START_CHAR = 'A-Z_a-z\x{C0}-\x{D6}\x{D8}-\x{F6}\x{F8}-\x{2FF}\x{370}-\x{37D}'
+        . '\x{37F}-\x{1FFF}\x{200C}-\x{200D}\x{2070}-\x{218F}\x{2C00}-\x{2FEF}\x{3001}-\x{D7FF}'
+        . '\x{F900}-\x{FDCF}\x{FDF0}-\x{FFFD}\x{10000}-\x{EFFFF}';
+
+    /** XML 1.0 NameChar without `:` (regex character-class body, /u). */
+    private const NAME_CHAR = self::NAME_START_CHAR . '\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}';
+
     private \XMLWriter $writer;
     private string $rootElement;
     private string $rowElement;
@@ -29,19 +57,7 @@ class XmlWriter implements Writer
      */
     public function write(array $row): void
     {
-        $this->writer->startElement($this->rowElement);
-        foreach ($row as $key => $value) {
-            $elementName = $this->sanitizeElementName((string) $key);
-            $this->writer->startElement($elementName);
-            if (is_scalar($value) || $value === null) {
-                $this->writer->text((string) ($value ?? ''));
-            } else {
-                $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                $this->writer->text($encoded === false ? '' : $encoded);
-            }
-            $this->writer->endElement();
-        }
-        $this->writer->endElement();
+        $this->writeElement($this->rowElement, $row);
     }
 
     public function close(): void
@@ -56,6 +72,81 @@ class XmlWriter implements Writer
         return $this->fileQuery->query === null
             ? $this->fileQuery->withQuery($this->rootElement . '.' . $this->rowElement)
             : $this->fileQuery;
+    }
+
+    /**
+     * Writes `$value` under `$name`: once, or once per item of a list.
+     */
+    private function writeNamed(string $name, mixed $value): void
+    {
+        if (is_array($value) && array_is_list($value)) {
+            foreach ($value as $item) {
+                $this->writeElement($name, $item);
+            }
+            return;
+        }
+
+        $this->writeElement($name, $value);
+    }
+
+    private function writeElement(string $name, mixed $value): void
+    {
+        $this->writer->startElement($this->sanitizeElementName($name));
+
+        if (!is_array($value)) {
+            $this->writeText($value);
+            $this->writer->endElement();
+            return;
+        }
+
+        if (array_is_list($value)) {
+            // A list directly inside a list has no name of its own.
+            foreach ($value as $item) {
+                $this->writeElement(self::LIST_ITEM_ELEMENT, $item);
+            }
+            $this->writer->endElement();
+            return;
+        }
+
+        $attributes = $value[self::ATTRIBUTES_KEY] ?? null;
+        if (is_array($attributes) && $attributes !== [] && !array_is_list($attributes)) {
+            foreach ($attributes as $attribute => $attributeValue) {
+                $this->writer->writeAttribute(
+                    $this->sanitizeElementName((string) $attribute),
+                    $this->scalarText($attributeValue)
+                );
+            }
+            unset($value[self::ATTRIBUTES_KEY]);
+
+            if (array_keys($value) === [self::VALUE_KEY] && !is_array($value[self::VALUE_KEY])) {
+                $this->writeText($value[self::VALUE_KEY]);
+                $this->writer->endElement();
+                return;
+            }
+        }
+
+        foreach ($value as $childName => $childValue) {
+            $this->writeNamed((string) $childName, $childValue);
+        }
+        $this->writer->endElement();
+    }
+
+    private function writeText(mixed $value): void
+    {
+        $this->writer->text($this->scalarText($value));
+    }
+
+    private function scalarText(mixed $value): string
+    {
+        if (is_scalar($value) || $value === null) {
+            return (string) ($value ?? '');
+        }
+        if ($value instanceof \Stringable) {
+            return (string) $value;
+        }
+
+        $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        return $encoded === false ? '' : $encoded;
     }
 
     /**
@@ -74,13 +165,23 @@ class XmlWriter implements Writer
         return [$this->sanitizeElementName($root), $this->sanitizeElementName($row)];
     }
 
+    /**
+     * A valid XML name (XML 1.0, fifth edition) without a namespace prefix: any other
+     * character becomes `_`, and `field_` is prepended when the name does not start
+     * with a name-start character. The colon is replaced too, since the writer
+     * declares no namespaces.
+     */
     private function sanitizeElementName(string $name): string
     {
-        $name = preg_replace('/[^A-Za-z0-9_.:-]/', '_', $name) ?? 'field';
-        if ($name === '' || preg_match('/^[^A-Za-z_]/', $name) === 1) {
-            $name = 'field_' . $name;
+        $sanitized = preg_replace('/[^' . self::NAME_CHAR . ']/u', '_', $name)
+            // Not valid UTF-8: fall back to ASCII, byte by byte.
+            ?? preg_replace('/[^A-Za-z0-9_.\-]/', '_', $name)
+            ?? '';
+
+        if ($sanitized === '' || preg_match('/^[' . self::NAME_START_CHAR . ']/u', $sanitized) !== 1) {
+            $sanitized = 'field_' . $sanitized;
         }
 
-        return $name;
+        return $sanitized;
     }
 }
