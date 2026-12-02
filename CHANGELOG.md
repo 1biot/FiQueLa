@@ -18,7 +18,10 @@
   `Format "parquet" does not support writing`.
 - **Native or pure PHP reading.** The package uses the native `arrow` extension
   (`pie install flow-php/arrow-ext`) when it is loaded and its pure PHP implementation otherwise;
-  FiQueLa queries are the same either way and the engine cannot be chosen.
+  FiQueLa queries are the same either way and the engine cannot be chosen. On 1,000,000 rows
+  (Apple M4 Pro, PHP 8.5, Snappy) the extension reads 11–17× faster than pure PHP and 3–10×
+  faster end to end through FiQueLa (`SELECT COUNT(*)` 6.3 s → 1.2 s), with about 8 MB instead
+  of 75 MB peak memory. Both engines return the same rows.
 - **Temporal values as strings**, like XLSX and ODS dates, also inside nested columns: `DATE` as
   `2024-01-15`, `TIMESTAMP` (and legacy `INT96`) as ISO 8601 — `2024-01-15T10:20:30+00:00`, with
   microseconds (`2024-01-15T10:20:30.123456+00:00`) when there are any — and `TIME` as `10:20:30`

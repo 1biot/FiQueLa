@@ -60,7 +60,7 @@ abstract class ParquetProvider extends AbstractStream
             $file = (new Reader())->read($this->parquetFilePath);
             // The footer is read lazily; reading the schema here reports a file that is not
             // Parquet as "unable to open" rather than as a read error.
-            $temporalColumns = self::temporalRootColumns($file->schema());
+            $normalizers = self::rootNormalizers($file->schema());
         } catch (\Throwable $throwable) {
             $file?->close();
             throw new Exception\UnableOpenFileException(
@@ -71,9 +71,9 @@ abstract class ParquetProvider extends AbstractStream
 
         try {
             foreach ($file->values() as $row) {
-                foreach ($temporalColumns as $name => $column) {
+                foreach ($normalizers as $name => $normalizer) {
                     if (isset($row[$name])) {
-                        $row[$name] = self::normalizeValue($row[$name], $column);
+                        $row[$name] = $normalizer($row[$name]);
                     }
                 }
 
@@ -95,100 +95,102 @@ abstract class ParquetProvider extends AbstractStream
     }
 
     /**
-     * Root columns holding a date, timestamp or time somewhere inside. Only these are
-     * normalized, the other values are passed through as the package returns them.
+     * A normalizer per root column holding a date, timestamp or time somewhere inside. The
+     * other columns are passed through as the package returns them.
      *
-     * @return array<string, Column>
+     * The normalizers are built once from the schema, so a row costs one closure call per
+     * temporal column and no schema lookups.
+     *
+     * @return array<string, \Closure(mixed): mixed>
      */
-    private static function temporalRootColumns(Schema $schema): array
+    private static function rootNormalizers(Schema $schema): array
     {
-        $columns = [];
+        $normalizers = [];
         foreach ($schema->columns() as $column) {
-            if (self::holdsTemporalValues($column)) {
-                $columns[$column->name()] = $column;
+            $normalizer = self::normalizer($column);
+            if ($normalizer !== null) {
+                $normalizers[$column->name()] = $normalizer;
             }
         }
 
-        return $columns;
+        return $normalizers;
     }
 
-    private static function holdsTemporalValues(Column $column): bool
+    /**
+     * @return (\Closure(mixed): mixed)|null null when the column holds no temporal values
+     */
+    private static function normalizer(Column $column): ?\Closure
     {
-        if ($column instanceof NestedColumn) {
-            foreach ($column->children() as $child) {
-                if (self::holdsTemporalValues($child)) {
-                    return true;
-                }
+        if (!$column instanceof NestedColumn) {
+            return self::leafNormalizer($column);
+        }
+
+        if ($column->isList() || $column->isMap()) {
+            $itemColumn = $column->isList() ? $column->getListElement() : $column->getMapValueColumn();
+            $item = $itemColumn === null ? null : self::normalizer($itemColumn);
+            if ($item === null) {
+                return null;
             }
 
-            return false;
+            // array_map() with a single array keeps the keys, so map keys stay as they are
+            return static fn (mixed $value): mixed => is_array($value) ? array_map($item, $value) : $value;
         }
 
-        if ($column->type() === PhysicalType::INT96) {
-            return true;
+        $children = [];
+        foreach ($column->children() as $child) {
+            $normalizer = self::normalizer($child);
+            if ($normalizer !== null) {
+                $children[$child->name()] = $normalizer;
+            }
         }
 
-        return in_array(
-            $column->logicalType()?->name(),
-            [LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::TIME],
-            true
-        );
-    }
-
-    private static function normalizeValue(mixed $value, Column $column): mixed
-    {
-        if ($value === null) {
+        if ($children === []) {
             return null;
         }
 
-        if (!$column instanceof NestedColumn) {
-            return self::normalizeTemporal($value, $column->logicalType()?->name() === LogicalType::DATE);
-        }
-
-        if (!is_array($value)) {
-            return self::normalizeTemporal($value, false);
-        }
-
-        if ($column->isList()) {
-            $element = $column->getListElement();
-            foreach ($value as $key => $item) {
-                $value[$key] = self::normalizeValue($item, $element);
-            }
-
-            return $value;
-        }
-
-        if ($column->isMap()) {
-            $valueColumn = $column->getMapValueColumn();
-            if ($valueColumn === null) {
+        return static function (mixed $value) use ($children): mixed {
+            if (!is_array($value)) {
                 return $value;
             }
 
-            foreach ($value as $key => $item) {
-                $value[$key] = self::normalizeValue($item, $valueColumn);
+            foreach ($children as $name => $normalizer) {
+                if (isset($value[$name])) {
+                    $value[$name] = $normalizer($value[$name]);
+                }
             }
 
             return $value;
-        }
-
-        foreach ($column->children() as $child) {
-            $name = $child->name();
-            if (array_key_exists($name, $value)) {
-                $value[$name] = self::normalizeValue($value[$name], $child);
-            }
-        }
-
-        return $value;
+        };
     }
 
-    private static function normalizeTemporal(mixed $value, bool $isDate): mixed
+    /**
+     * @return (\Closure(mixed): mixed)|null
+     */
+    private static function leafNormalizer(Column $column): ?\Closure
+    {
+        $logicalType = $column->logicalType()?->name();
+        if ($logicalType === LogicalType::DATE) {
+            return static fn (mixed $value): mixed => $value instanceof \DateTimeInterface
+                ? $value->format('Y-m-d')
+                : $value;
+        }
+
+        if (
+            $logicalType === LogicalType::TIMESTAMP
+            || $logicalType === LogicalType::TIME
+            || $column->type() === PhysicalType::INT96
+        ) {
+            return self::normalizeTemporal(...);
+        }
+
+        return null;
+    }
+
+    private static function normalizeTemporal(mixed $value): mixed
     {
         if ($value instanceof \DateTimeInterface) {
-            if ($isDate) {
-                return $value->format('Y-m-d');
-            }
-
-            return $value->format($value->format('u') === '000000' ? 'c' : 'Y-m-d\TH:i:s.uP');
+            // One format() call: without a fraction of a second this is the `c` format.
+            return str_replace('.000000', '', $value->format('Y-m-d\TH:i:s.uP'));
         }
 
         if ($value instanceof \DateInterval) {
