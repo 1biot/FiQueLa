@@ -8,10 +8,10 @@
 ![Packagist License](https://img.shields.io/packagist/l/1biot/fiquela)
 
 ![Coverage](https://img.shields.io/badge/coverage-91.73%25-lightgreen)
-![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2239-lightgreen)
+![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2259-lightgreen)
 ![PHPStan](https://img.shields.io/badge/phpstan-level_8-lightgreen)
 
-**FiQueLa** brings SQL querying to structured files. Filter, join, group, aggregate, and export data from XML, CSV, JSON, NDJSON, YAML, NEON, XLSX, ODS, and HTTP access logs — using familiar SQL syntax or a fluent PHP API.
+**FiQueLa** brings SQL querying to structured files. Filter, join, group, aggregate, and export data from XML, CSV, JSON, NDJSON, YAML, NEON, XLSX, ODS, Parquet, and HTTP access logs — using familiar SQL syntax or a fluent PHP API.
 
 ```sql
 SELECT brand, COUNT(id) AS products, AVG(price) AS avg_price
@@ -48,8 +48,11 @@ LIMIT 10
 | ODS             | `ods`      | ✅    | ✅            |
 | YAML            | `yaml`     | ✅    | —            |
 | NEON            | `neon`     | ✅    | —            |
+| Parquet         | `parquet`  | ✅ ¹  | —            |
 | HTTP access log | `log`      | ✅    | —            |
 | Directory       | `dir`      | ✅    | —            |
+
+¹ Needs the optional `flow-php/parquet` package and PHP 8.3+, see [Parquet](#parquet).
 
 ---
 
@@ -61,6 +64,12 @@ composer require 1biot/fiquela
 
 Requires PHP 8.2+ with `ext-fileinfo`, `ext-json`,  `ext-mbstring`, `ext-xmlreader`, `ext-libxml` and
 `ext-iconv`.
+
+Reading Parquet files is optional and needs PHP 8.3+ with `ext-bcmath` and `ext-zlib`:
+
+```bash
+composer require flow-php/parquet
+```
 
 ---
 
@@ -273,6 +282,36 @@ ORDER BY revenue DESC
 | sort   | 42      | 42       | 2.1      | <1%          | 18 540.2    |
 ```
 
+### Parquet
+
+Query Apache Parquet files with the optional [`flow-php/parquet`](https://flow-php.com/documentation/components/libs/parquet/)
+package (PHP 8.3+). Every row of the file is one record; `LIST`, `MAP` and `STRUCT` columns are arrays, so nested
+fields work with dot paths.
+
+```sql
+SELECT customer.city AS city, COUNT(*) AS orders, SUM(total) AS revenue
+FROM parquet(orders.parquet).*
+WHERE created >= "2026-01-01"
+GROUP BY city
+ORDER BY revenue DESC
+```
+
+The package reads files in pure PHP. With its native extension
+[`flow-php/arrow-ext`](https://flow-php.com/documentation/components/extensions/arrow-ext/) loaded, the same query is
+read natively and faster, with no change in FiQueLa. Install it with [PIE](https://github.com/php/pie)
+(prebuilt binaries for Linux x86_64/ARM64 and macOS ARM64, PHP 8.3+):
+
+```bash
+pie install flow-php/arrow-ext
+```
+
+The native engine refuses a few rare column types (e.g. `INTERVAL`, LZO compression). For such files, force the pure
+PHP reader with the `engine` parameter: `parquet(orders.parquet, engine: "php")` (default `"auto"`).
+
+Temporal values become strings: `DATE` as `2026-01-15`, `TIMESTAMP` as ISO 8601 (`2026-01-15T10:20:30+00:00`, with
+microseconds when there are any), `TIME` as `10:20:30`. Without the package, or on PHP 8.2, opening a Parquet file
+throws `MissingDependencyException`.
+
 ### HTTP Access Log Parsing
 
 Query Nginx and Apache access logs with standard FQL — filter by status code, group by path, aggregate response times.
@@ -365,7 +404,7 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
 ## Roadmap
 
 - [ ] MessagePack format support
-- [ ] Parquet format support
+- [ ] Parquet writing (`INTO parquet(...)`)
 - [ ] Redis / APCu hashmap cache for JOIN
 - [ ] LSP server for `.fql` files (PhpStorm, VS Code)
 - [x] ~~**Operator BETWEEN**: Add operator `BETWEEN` for filtering data and add support for dates and ranges.~~
@@ -379,6 +418,7 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
   for exporting data to files (CSV, NDJson, MessagePack, and more...) by `INTO` clause.~~
 - [x] ~~**Documentation**: Create detailed guides and examples for advanced use cases.~~ - [docs.fiquela.io](https://docs.fiquela.io)
 - [x] ~~**Tests**: Increase test coverage (90%+).~~
+- [x] ~~**Parquet**: Read Parquet files (`parquet(...)`), natively with `flow-php/arrow-ext`.~~
 
 ---
 

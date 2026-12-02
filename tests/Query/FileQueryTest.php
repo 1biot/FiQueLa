@@ -24,6 +24,7 @@ class FileQueryTest extends TestCase
             'yaml(./path/to/file)' => null,
             'xls(./path/to/file)' => null,
             'ods(./path/to/file)' => null,
+            'parquet(./path/to/file)' => null,
             // format(file).query
             'csv(./path/to/file).query.path' => null,
             'xml(feed.xml).SHOP.ITEM' => null,
@@ -63,6 +64,10 @@ class FileQueryTest extends TestCase
             'json("./a, b: c.json").data.users' => null,
             'jsonFile("./žluťoučký kůň (1).json").*' => 'jsonfile("./žluťoučký kůň (1).json").*',
             'log("./logs/access (old).log", "apache_common").*' => null,
+            // Parquet with the engine param
+            'parquet(data.parquet, "auto").*' => 'parquet(data.parquet).*',
+            'parquet(data.parquet, "php").*' => null,
+            'parquet(data.parquet, engine: "php").*' => 'parquet(data.parquet, "php").*',
             'dir("./my files (2)")' => null,
             // single-quoted file paths — written with double quotes unless the path contains `"`
             "csv('./data.csv')" => 'csv(./data.csv)',

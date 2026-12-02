@@ -56,6 +56,11 @@ final class Provider
             $stream->setPattern($logPattern);
         }
 
+        $parquetEngine = $queryPath->getParam('engine');
+        if ($parquetEngine !== null && $stream instanceof Stream\Parquet) {
+            $stream->setEngine($parquetEngine);
+        }
+
         if ($queryPath->query === null) {
             return $stream->query();
         }

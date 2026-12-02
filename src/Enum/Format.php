@@ -20,9 +20,10 @@ enum Format: string
     case ODS = 'ods';
     case DIR = 'dir';
     case LOG = 'log';
+    case PARQUET = 'parquet';
 
     /**
-     * @return class-string<Stream\Csv|Stream\Json|Stream\JsonStream|Stream\Xml|Stream\Neon|Stream\Yaml|Stream\NDJson|Stream\Xls|Stream\Ods|Stream\Dir|Stream\AccessLog>
+     * @return class-string<Stream\Csv|Stream\Json|Stream\JsonStream|Stream\Xml|Stream\Neon|Stream\Yaml|Stream\NDJson|Stream\Xls|Stream\Ods|Stream\Dir|Stream\AccessLog|Stream\Parquet>
      */
     public function getFormatProviderClass(): string
     {
@@ -38,6 +39,7 @@ enum Format: string
             self::ODS => Stream\Ods::class,
             self::DIR => Stream\Dir::class,
             self::LOG => Stream\AccessLog::class,
+            self::PARQUET => Stream\Parquet::class,
         };
     }
 
@@ -57,6 +59,7 @@ enum Format: string
             'ods' => self::ODS,
             'dir' => self::DIR,
             'log' => self::LOG,
+            'parquet' => self::PARQUET,
             default => throw new Exception\InvalidFormatException(sprintf('Unsupported file format "%s"', $extension)),
         };
     }
@@ -65,6 +68,7 @@ enum Format: string
      * @implements Interface\Stream<Stream\Xml|Stream\Json|Stream\JsonStream|Stream\Yaml|Stream\Neon|Stream\Csv|Stream\Xls|Stream\Ods>
      * @throws Exception\InvalidFormatException
      * @throws Exception\FileNotFoundException
+     * @throws Exception\MissingDependencyException when the format needs a package that is not installed
      */
     public function openFile(string $path): Interface\Stream
     {
@@ -94,6 +98,7 @@ enum Format: string
             self::CSV => ['encoding' => 'utf-8', 'delimiter' => ',', 'useHeader' => '1', 'enclosure' => '"', 'bom' => '0'],
             self::XML => ['encoding' => 'utf-8'],
             self::LOG => ['format' => 'nginx_combined'],
+            self::PARQUET => ['engine' => Stream\ParquetProvider::ENGINE_AUTO],
             default   => [],
         };
     }
@@ -111,6 +116,7 @@ enum Format: string
             self::CSV => ['encoding', 'delimiter', 'useHeader', 'enclosure', 'bom'],
             self::XML => ['encoding'],
             self::LOG => ['format', 'pattern'],
+            self::PARQUET => ['engine'],
             default => [],
         };
     }
@@ -127,6 +133,7 @@ enum Format: string
             self::CSV => ['encoding', 'delimiter', 'useHeader'],
             self::XML => ['encoding'],
             self::LOG => ['format'],
+            self::PARQUET => ['engine'],
             default => [],
         };
     }
@@ -142,6 +149,7 @@ enum Format: string
             self::CSV => $this->validateCsvParams($params),
             self::XML => $this->validateXmlParams($params),
             self::LOG => $this->validateLogParams($params),
+            self::PARQUET => $this->validateParquetParams($params),
             default   => null,
         };
     }
@@ -170,6 +178,9 @@ enum Format: string
             self::LOG => $named !== []
                 ? array_merge($defaults, $named)
                 : ['format' => $positional[0] ?? $defaults['format']],
+            self::PARQUET => $named !== []
+                ? array_merge($defaults, $named)
+                : ['engine' => $positional[0] ?? $defaults['engine']],
             default => [],
         };
     }
@@ -258,6 +269,24 @@ enum Format: string
                     $format,
                     implode(', ', LogFormat::getAvailableProfiles())
                 )
+            );
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @throws Exception\InvalidFormatException
+     */
+    private function validateParquetParams(array $params): void
+    {
+        if (!isset($params['engine'])) {
+            return;
+        }
+
+        $engines = [Stream\ParquetProvider::ENGINE_AUTO, Stream\ParquetProvider::ENGINE_PHP];
+        if (!in_array(strtolower((string) $params['engine']), $engines, true)) {
+            throw new Exception\InvalidFormatException(
+                sprintf('Parquet engine must be one of "%s", got "%s"', implode('", "', $engines), $params['engine'])
             );
         }
     }

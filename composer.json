@@ -21,7 +21,12 @@
     "squizlabs/php_codesniffer": "^3.13.6",
     "phpunit/phpunit": "^10",
     "tracy/tracy": "^2.10",
-    "phpstan/phpstan": "1.12.13"
+    "phpstan/phpstan": "1.12.13",
+    "flow-php/parquet": "^0.48"
+  },
+  "suggest": {
+    "flow-php/parquet": "Read Parquet files with parquet(...) (PHP 8.3+, ext-bcmath, ext-zlib)",
+    "ext-arrow": "Native, faster Parquet reading for flow-php/parquet (flow-php/arrow-ext)"
   },
   "minimum-stability": "stable",
   "autoload": {
@@ -138,7 +143,7 @@
   },
   "config": {
     "platform": {
-      "php": "8.2.0"
+      "php": "8.3.0"
     }
   }
 }

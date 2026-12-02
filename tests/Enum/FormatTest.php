@@ -42,6 +42,20 @@ class FormatTest extends TestCase
         $this->assertInstanceOf($expectedClass, $stream);
     }
 
+    public function testParquetEngineParam(): void
+    {
+        $this->assertSame(['engine' => 'auto'], Format::PARQUET->getDefaultParams());
+        $this->assertSame(['engine' => 'php'], Format::PARQUET->normalizeParams(['php'], []));
+        $this->assertSame(['engine' => 'php'], Format::PARQUET->normalizeParams([], ['engine' => 'php']));
+        $this->assertSame(['engine' => 'auto'], Format::PARQUET->normalizeParams([], []));
+
+        Format::PARQUET->validateParams(['engine' => 'PHP']);
+
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage('Parquet engine must be one of "auto", "php", got "rust"');
+        Format::PARQUET->validateParams(['engine' => 'rust']);
+    }
+
     public function testFromStringThrowsOnUnsupported(): void
     {
         $this->expectException(InvalidFormatException::class);
@@ -70,6 +84,8 @@ class FormatTest extends TestCase
             'xlsx' => ['xlsx', Format::XLS],
             'ods' => ['ods', Format::ODS],
             'dir' => ['dir', Format::DIR],
+            'parquet' => ['parquet', Format::PARQUET],
+            'parquet upper' => ['PARQUET', Format::PARQUET],
         ];
     }
 
@@ -89,6 +105,7 @@ class FormatTest extends TestCase
             'xls' => [Format::XLS, Stream\Xls::class],
             'ods' => [Format::ODS, Stream\Ods::class],
             'dir' => [Format::DIR, Stream\Dir::class],
+            'parquet' => [Format::PARQUET, Stream\Parquet::class],
         ];
     }
 
