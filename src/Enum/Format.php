@@ -20,9 +20,10 @@ enum Format: string
     case ODS = 'ods';
     case DIR = 'dir';
     case LOG = 'log';
+    case PARQUET = 'parquet';
 
     /**
-     * @return class-string<Stream\Csv|Stream\Json|Stream\JsonStream|Stream\Xml|Stream\Neon|Stream\Yaml|Stream\NDJson|Stream\Xls|Stream\Ods|Stream\Dir|Stream\AccessLog>
+     * @return class-string<Stream\Csv|Stream\Json|Stream\JsonStream|Stream\Xml|Stream\Neon|Stream\Yaml|Stream\NDJson|Stream\Xls|Stream\Ods|Stream\Dir|Stream\AccessLog|Stream\Parquet>
      */
     public function getFormatProviderClass(): string
     {
@@ -38,6 +39,7 @@ enum Format: string
             self::ODS => Stream\Ods::class,
             self::DIR => Stream\Dir::class,
             self::LOG => Stream\AccessLog::class,
+            self::PARQUET => Stream\Parquet::class,
         };
     }
 
@@ -57,6 +59,7 @@ enum Format: string
             'ods' => self::ODS,
             'dir' => self::DIR,
             'log' => self::LOG,
+            'parquet' => self::PARQUET,
             default => throw new Exception\InvalidFormatException(sprintf('Unsupported file format "%s"', $extension)),
         };
     }
@@ -65,6 +68,7 @@ enum Format: string
      * @implements Interface\Stream<Stream\Xml|Stream\Json|Stream\JsonStream|Stream\Yaml|Stream\Neon|Stream\Csv|Stream\Xls|Stream\Ods>
      * @throws Exception\InvalidFormatException
      * @throws Exception\FileNotFoundException
+     * @throws Exception\MissingDependencyException when the format needs a package that is not installed
      */
     public function openFile(string $path): Interface\Stream
     {

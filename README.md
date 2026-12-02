@@ -7,11 +7,11 @@
 ![Packagist Dependency Version](https://img.shields.io/packagist/dependency-v/1biot/fiquela/php)
 ![Packagist License](https://img.shields.io/packagist/l/1biot/fiquela)
 
-![Coverage](https://img.shields.io/badge/coverage-91.73%25-lightgreen)
-![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2239-lightgreen)
+![Coverage](https://img.shields.io/badge/coverage-91.72%25-lightgreen)
+![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2256-lightgreen)
 ![PHPStan](https://img.shields.io/badge/phpstan-level_8-lightgreen)
 
-**FiQueLa** brings SQL querying to structured files. Filter, join, group, aggregate, and export data from XML, CSV, JSON, NDJSON, YAML, NEON, XLSX, ODS, and HTTP access logs — using familiar SQL syntax or a fluent PHP API.
+**FiQueLa** brings SQL querying to structured files. Filter, join, group, aggregate, and export data from XML, CSV, JSON, NDJSON, YAML, NEON, XLSX, ODS, Parquet, and HTTP access logs — using familiar SQL syntax or a fluent PHP API.
 
 ```sql
 SELECT brand, COUNT(id) AS products, AVG(price) AS avg_price
@@ -48,8 +48,11 @@ LIMIT 10
 | ODS             | `ods`      | ✅    | ✅            |
 | YAML            | `yaml`     | ✅    | —            |
 | NEON            | `neon`     | ✅    | —            |
+| Parquet         | `parquet`  | ✅ ¹  | —            |
 | HTTP access log | `log`      | ✅    | —            |
 | Directory       | `dir`      | ✅    | —            |
+
+¹ Needs the optional `flow-php/parquet` package and PHP 8.3+, see [Installation](#installation).
 
 ---
 
@@ -61,6 +64,14 @@ composer require 1biot/fiquela
 
 Requires PHP 8.2+ with `ext-fileinfo`, `ext-json`,  `ext-mbstring`, `ext-xmlreader`, `ext-libxml` and
 `ext-iconv`.
+
+Reading Parquet files is optional and needs PHP 8.3+ with `ext-bcmath` and `ext-zlib`. The native
+[`flow-php/arrow-ext`](https://flow-php.com/documentation/components/extensions/arrow-ext/) extension, when loaded,
+makes it faster:
+
+```bash
+composer require flow-php/parquet
+```
 
 ---
 
@@ -365,7 +376,7 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
 ## Roadmap
 
 - [ ] MessagePack format support
-- [ ] Parquet format support
+- [ ] Parquet writing (`INTO parquet(...)`)
 - [ ] Redis / APCu hashmap cache for JOIN
 - [ ] LSP server for `.fql` files (PhpStorm, VS Code)
 - [x] ~~**Operator BETWEEN**: Add operator `BETWEEN` for filtering data and add support for dates and ranges.~~
@@ -379,6 +390,7 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
   for exporting data to files (CSV, NDJson, MessagePack, and more...) by `INTO` clause.~~
 - [x] ~~**Documentation**: Create detailed guides and examples for advanced use cases.~~ - [docs.fiquela.io](https://docs.fiquela.io)
 - [x] ~~**Tests**: Increase test coverage (90%+).~~
+- [x] ~~**Parquet**: Read Parquet files (`parquet(...)`), natively with `flow-php/arrow-ext`.~~
 
 ---
 

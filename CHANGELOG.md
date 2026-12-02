@@ -1,5 +1,45 @@
 # Changelog
 
+## [3.7.0]
+
+> Reads Apache Parquet files: `FROM parquet(orders.parquet).*`, in pure PHP or natively with the
+> `flow-php/arrow-ext` extension. Needs the optional `flow-php/parquet` package and PHP 8.3+;
+> FiQueLa itself still runs on PHP 8.2.
+
+### Added
+
+- **Parquet reader.** `parquet(file.parquet)` in FQL, `Provider::fromFile('data.parquet')`,
+  `Provider::fromFileQuery('parquet(data.parquet).*')` and `Format::PARQUET` read a Parquet file
+  through [`flow-php/parquet`](https://flow-php.com/documentation/components/libs/parquet/), row by
+  row. Every row is one record keyed by the root column names; `LIST`, `MAP` and `STRUCT` columns
+  are arrays, so `SELECT address.city` and the other dot paths work. The path after the file
+  (`.*`) selects nothing: the rows are always the root. New `Stream\Parquet` (with
+  `Stream\ParquetProvider`). Read only: `INTO parquet(...)` throws
+  `Format "parquet" does not support writing`.
+- **Native or pure PHP reading.** The package uses the native `arrow` extension
+  (`pie install flow-php/arrow-ext`) when it is loaded and its pure PHP implementation otherwise;
+  FiQueLa queries are the same either way and the engine cannot be chosen. On 1,000,000 rows
+  (Apple M4 Pro, PHP 8.5, Snappy) the extension reads 11–17× faster than pure PHP and 3–10×
+  faster end to end through FiQueLa (`SELECT COUNT(*)` 6.3 s → 1.2 s), with about 8 MB instead
+  of 75 MB peak memory. Both engines return the same rows.
+- **Temporal values as strings**, like XLSX and ODS dates, also inside nested columns: `DATE` as
+  `2024-01-15`, `TIMESTAMP` (and legacy `INT96`) as ISO 8601 — `2024-01-15T10:20:30+00:00`, with
+  microseconds (`2024-01-15T10:20:30.123456+00:00`) when there are any — and `TIME` as `10:20:30`
+  (`23:59:59.500000` with a fraction). Other values come as the package returns them: `DECIMAL`
+  as float, `UUID`, `JSON` and unsigned 64-bit integers as strings.
+- **`MissingDependencyException`.** Opening a Parquet file without `flow-php/parquet`, or on PHP
+  8.2, throws it with rule `missing-dependency` and params `format`, `package` and `php`
+  (`Reading Parquet files requires PHP 8.3.0 or newer (running 8.2.31) and the
+  "flow-php/parquet" package.`). `Parquet::isAvailable()` checks it in advance. A file that is
+  not Parquet throws `UnableOpenFileException` (`Unable to open Parquet file "…": …`).
+
+### Changed
+
+- **Composer.** `flow-php/parquet` and `ext-arrow` are listed under `suggest`; `flow-php/parquet`
+  is a dev dependency, so the development platform (`config.platform.php`) is PHP 8.3. The
+  library still requires PHP 8.2+. Contributors on PHP 8.2 install with
+  `composer install --ignore-platform-req=php` (as CI does); the Parquet tests are skipped there.
+
 ## [3.6.1]
 
 > Removes the local documentation. The documentation lives only at
