@@ -64,10 +64,7 @@ class FileQueryTest extends TestCase
             'json("./a, b: c.json").data.users' => null,
             'jsonFile("./žluťoučký kůň (1).json").*' => 'jsonfile("./žluťoučký kůň (1).json").*',
             'log("./logs/access (old).log", "apache_common").*' => null,
-            // Parquet with the engine param
-            'parquet(data.parquet, "auto").*' => 'parquet(data.parquet).*',
-            'parquet(data.parquet, "php").*' => null,
-            'parquet(data.parquet, engine: "php").*' => 'parquet(data.parquet, "php").*',
+            'parquet(data.parquet).*' => null,
             'dir("./my files (2)")' => null,
             // single-quoted file paths — written with double quotes unless the path contains `"`
             "csv('./data.csv')" => 'csv(./data.csv)',

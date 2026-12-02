@@ -42,20 +42,6 @@ class FormatTest extends TestCase
         $this->assertInstanceOf($expectedClass, $stream);
     }
 
-    public function testParquetEngineParam(): void
-    {
-        $this->assertSame(['engine' => 'auto'], Format::PARQUET->getDefaultParams());
-        $this->assertSame(['engine' => 'php'], Format::PARQUET->normalizeParams(['php'], []));
-        $this->assertSame(['engine' => 'php'], Format::PARQUET->normalizeParams([], ['engine' => 'php']));
-        $this->assertSame(['engine' => 'auto'], Format::PARQUET->normalizeParams([], []));
-
-        Format::PARQUET->validateParams(['engine' => 'PHP']);
-
-        $this->expectException(InvalidFormatException::class);
-        $this->expectExceptionMessage('Parquet engine must be one of "auto", "php", got "rust"');
-        Format::PARQUET->validateParams(['engine' => 'rust']);
-    }
-
     public function testFromStringThrowsOnUnsupported(): void
     {
         $this->expectException(InvalidFormatException::class);

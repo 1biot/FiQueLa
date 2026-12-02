@@ -16,8 +16,6 @@ use FQL\Query\FileQuery;
  *
  * The package picks its engine on its own: the native `arrow` extension
  * (`flow-php/arrow-ext`) when it is loaded, the pure PHP implementation otherwise.
- * {@see setEngine()} with {@see ENGINE_PHP} forces the PHP implementation, e.g. for a file
- * the native engine refuses.
  *
  * Every row of the file is one record keyed by the root column names. LIST, MAP and STRUCT
  * columns are arrays. Temporal values become strings, like XLSX/ODS dates: DATE as
@@ -27,16 +25,11 @@ use FQL\Query\FileQuery;
  */
 abstract class ParquetProvider extends AbstractStream
 {
-    public const ENGINE_AUTO = 'auto';
-    public const ENGINE_PHP = 'php';
-
     /** Composer package that reads Parquet files. */
     public const PACKAGE = 'flow-php/parquet';
 
     /** Lowest PHP version {@see PACKAGE} supports. */
     public const MINIMUM_PHP = '8.3.0';
-
-    private string $engine = self::ENGINE_AUTO;
 
     protected function __construct(private readonly string $parquetFilePath)
     {
@@ -52,35 +45,6 @@ abstract class ParquetProvider extends AbstractStream
             && class_exists(Reader::class);
     }
 
-    /**
-     * Whether the native `arrow` extension is loaded and used by {@see ENGINE_AUTO}.
-     */
-    public static function isNativeEngineLoaded(): bool
-    {
-        return extension_loaded('arrow');
-    }
-
-    /**
-     * @throws Exception\InvalidArgumentException
-     */
-    public function setEngine(string $engine): self
-    {
-        $engine = strtolower($engine);
-        if (!in_array($engine, [self::ENGINE_AUTO, self::ENGINE_PHP], true)) {
-            throw new Exception\InvalidArgumentException(
-                sprintf('Unknown Parquet engine "%s". Available: auto, php', $engine)
-            );
-        }
-
-        $this->engine = $engine;
-        return $this;
-    }
-
-    public function getEngine(): string
-    {
-        return $this->engine;
-    }
-
     public function getStream(?string $query): \ArrayIterator
     {
         return new \ArrayIterator(iterator_to_array($this->getStreamGenerator($query)));
@@ -93,8 +57,7 @@ abstract class ParquetProvider extends AbstractStream
     {
         $file = null;
         try {
-            $reader = $this->engine === self::ENGINE_PHP ? Reader::php() : new Reader();
-            $file = $reader->read($this->parquetFilePath);
+            $file = (new Reader())->read($this->parquetFilePath);
             // The footer is read lazily; reading the schema here reports a file that is not
             // Parquet as "unable to open" rather than as a read error.
             $temporalColumns = self::temporalRootColumns($file->schema());
@@ -128,12 +91,7 @@ abstract class ParquetProvider extends AbstractStream
 
     public function provideSource(): string
     {
-        $params = [FileQuery::pathToFql(basename($this->parquetFilePath))];
-        if ($this->engine !== self::ENGINE_AUTO) {
-            $params[] = sprintf('"%s"', $this->engine);
-        }
-
-        return sprintf('parquet(%s)', implode(', ', $params));
+        return sprintf('parquet(%s)', FileQuery::pathToFql(basename($this->parquetFilePath)));
     }
 
     /**

@@ -98,7 +98,6 @@ enum Format: string
             self::CSV => ['encoding' => 'utf-8', 'delimiter' => ',', 'useHeader' => '1', 'enclosure' => '"', 'bom' => '0'],
             self::XML => ['encoding' => 'utf-8'],
             self::LOG => ['format' => 'nginx_combined'],
-            self::PARQUET => ['engine' => Stream\ParquetProvider::ENGINE_AUTO],
             default   => [],
         };
     }
@@ -116,7 +115,6 @@ enum Format: string
             self::CSV => ['encoding', 'delimiter', 'useHeader', 'enclosure', 'bom'],
             self::XML => ['encoding'],
             self::LOG => ['format', 'pattern'],
-            self::PARQUET => ['engine'],
             default => [],
         };
     }
@@ -133,7 +131,6 @@ enum Format: string
             self::CSV => ['encoding', 'delimiter', 'useHeader'],
             self::XML => ['encoding'],
             self::LOG => ['format'],
-            self::PARQUET => ['engine'],
             default => [],
         };
     }
@@ -149,7 +146,6 @@ enum Format: string
             self::CSV => $this->validateCsvParams($params),
             self::XML => $this->validateXmlParams($params),
             self::LOG => $this->validateLogParams($params),
-            self::PARQUET => $this->validateParquetParams($params),
             default   => null,
         };
     }
@@ -178,9 +174,6 @@ enum Format: string
             self::LOG => $named !== []
                 ? array_merge($defaults, $named)
                 : ['format' => $positional[0] ?? $defaults['format']],
-            self::PARQUET => $named !== []
-                ? array_merge($defaults, $named)
-                : ['engine' => $positional[0] ?? $defaults['engine']],
             default => [],
         };
     }
@@ -269,24 +262,6 @@ enum Format: string
                     $format,
                     implode(', ', LogFormat::getAvailableProfiles())
                 )
-            );
-        }
-    }
-
-    /**
-     * @param array<string, mixed> $params
-     * @throws Exception\InvalidFormatException
-     */
-    private function validateParquetParams(array $params): void
-    {
-        if (!isset($params['engine'])) {
-            return;
-        }
-
-        $engines = [Stream\ParquetProvider::ENGINE_AUTO, Stream\ParquetProvider::ENGINE_PHP];
-        if (!in_array(strtolower((string) $params['engine']), $engines, true)) {
-            throw new Exception\InvalidFormatException(
-                sprintf('Parquet engine must be one of "%s", got "%s"', implode('", "', $engines), $params['engine'])
             );
         }
     }

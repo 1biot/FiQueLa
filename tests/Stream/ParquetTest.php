@@ -12,7 +12,6 @@ use Flow\Parquet\Writer;
 use FQL\Enum\Format;
 use FQL\Enum\Operator;
 use FQL\Exception\FileNotFoundException;
-use FQL\Exception\InvalidArgumentException;
 use FQL\Exception\MissingDependencyException;
 use FQL\Exception\NotImplementedException;
 use FQL\Exception\UnableOpenFileException;
@@ -158,40 +157,11 @@ class ParquetTest extends TestCase
         $this->assertSame([], $rows[1]['history']);
     }
 
-    public function testPhpEngine(): void
-    {
-        $this->requireParquet();
-
-        $auto = Parquet::open($this->parquetFile);
-        $php = Parquet::open($this->parquetFile)->setEngine('PHP');
-
-        $this->assertSame('auto', $auto->getEngine());
-        $this->assertSame('php', $php->getEngine());
-        $this->assertSame(
-            iterator_to_array($auto->getStream(null)),
-            iterator_to_array($php->getStream(null))
-        );
-    }
-
-    public function testUnknownEngine(): void
-    {
-        $this->requireParquet();
-
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Unknown Parquet engine "rust". Available: auto, php');
-
-        Parquet::open($this->parquetFile)->setEngine('rust');
-    }
-
     public function testProvideSource(): void
     {
         $this->requireParquet();
 
-        $stream = Parquet::open($this->parquetFile);
-        $this->assertSame('parquet(products.parquet)', $stream->provideSource());
-
-        $stream->setEngine('php');
-        $this->assertSame('parquet(products.parquet, "php")', $stream->provideSource());
+        $this->assertSame('parquet(products.parquet)', Parquet::open($this->parquetFile)->provideSource());
     }
 
     public function testInvalidFile(): void
@@ -225,17 +195,17 @@ class ParquetTest extends TestCase
         );
     }
 
-    public function testFqlAggregateWithPhpEngine(): void
+    public function testFqlAggregate(): void
     {
         $this->requireParquet();
 
         $query = SqlProvider::compile(
             'SELECT COUNT(*) AS products, SUM(price) AS total, MAX(updated) AS last_update
-            FROM parquet(products.parquet, engine: "php").*',
+            FROM parquet(products.parquet).*',
             $this->directory
         )->toQuery();
 
-        $this->assertStringContainsString('FROM parquet(products.parquet, "php").*', (string) $query);
+        $this->assertStringContainsString('FROM parquet(products.parquet).*', (string) $query);
         $this->assertSame(
             [['products' => 3, 'total' => 59.89, 'last_update' => '2024-03-01T00:00:00+00:00']],
             iterator_to_array($query->execute()->fetchAll())

@@ -18,12 +18,7 @@
   `Format "parquet" does not support writing`.
 - **Native or pure PHP reading.** The package uses the native `arrow` extension
   (`pie install flow-php/arrow-ext`) when it is loaded and its pure PHP implementation otherwise;
-  FiQueLa queries are the same either way. The new `engine` parameter forces the pure PHP reader
-  for a file the native engine refuses (`INTERVAL` columns, LZO compression, …):
-  `parquet(data.parquet, engine: "php")` or positionally `parquet(data.parquet, "php")`; the
-  default is `"auto"` and is not written back. `Parquet::setEngine()` / `getEngine()` in the
-  fluent API, `Parquet::isNativeEngineLoaded()` tells whether the extension is loaded. An unknown
-  engine is an invalid file query (`Parquet engine must be one of "auto", "php", got "rust"`).
+  FiQueLa queries are the same either way and the engine cannot be chosen.
 - **Temporal values as strings**, like XLSX and ODS dates, also inside nested columns: `DATE` as
   `2024-01-15`, `TIMESTAMP` (and legacy `INT96`) as ISO 8601 — `2024-01-15T10:20:30+00:00`, with
   microseconds (`2024-01-15T10:20:30.123456+00:00`) when there are any — and `TIME` as `10:20:30`
