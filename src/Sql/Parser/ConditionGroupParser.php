@@ -80,8 +80,9 @@ final class ConditionGroupParser
                 continue;
             }
 
-            // Nested group
-            if ($token->type === TokenType::PAREN_OPEN) {
+            // Nested group – unless the parentheses are the start of an operand:
+            // `(price - cost) > 10`.
+            if ($token->type === TokenType::PAREN_OPEN && !self::startsAnOperand($stream)) {
                 $stream->consume();
                 $nestedEntries = $this->parseEntries($stream, null);
                 $stream->expect(TokenType::PAREN_CLOSE);
@@ -99,5 +100,34 @@ final class ConditionGroupParser
         }
 
         return $entries;
+    }
+
+    /**
+     * Whether the `(` at the stream's position opens an expression rather than a group
+     * of conditions: the token after its `)` continues an expression (an arithmetic
+     * operator) or a condition (a comparison, IS, NOT, LIKE, IN, BETWEEN, REGEXP).
+     */
+    private static function startsAnOperand(TokenStream $stream): bool
+    {
+        $depth = 0;
+        for ($offset = 0;; $offset++) {
+            $type = $stream->peekType($offset);
+            if ($type === TokenType::EOF) {
+                return false;
+            }
+            if ($type === TokenType::PAREN_OPEN) {
+                $depth++;
+            } elseif ($type === TokenType::PAREN_CLOSE && --$depth === 0) {
+                $next = $stream->peekType($offset + 1);
+                return $next->isOperator()
+                    || $next === TokenType::STAR
+                    || $next === TokenType::KEYWORD_IS
+                    || $next === TokenType::KEYWORD_NOT
+                    || $next === TokenType::KEYWORD_LIKE
+                    || $next === TokenType::KEYWORD_IN
+                    || $next === TokenType::KEYWORD_BETWEEN
+                    || $next === TokenType::KEYWORD_REGEXP;
+            }
+        }
     }
 }

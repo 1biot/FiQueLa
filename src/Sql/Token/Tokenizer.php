@@ -839,6 +839,7 @@ final class Tokenizer
         }
         return $previous === TokenType::PAREN_OPEN
             || $previous === TokenType::COMMA
+            || $previous === TokenType::STAR
             || $previous->isOperator()
             || $previous->isKeyword();
     }

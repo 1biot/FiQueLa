@@ -1,5 +1,69 @@
 # Changelog
 
+## [3.8.0]
+
+> Expressions as in SQL: parentheses, a unary minus, and aggregates inside expressions, in
+> HAVING and ORDER BY. Queries that returned a plausible but wrong result without an error
+> now fail or warn, and the formatter keeps comments.
+
+### Added
+
+- **Parentheses in expressions.** `(price - cost) * 1.21`, `a / (b * c)`,
+  `ROUND((a + b) / 2, 1)` in every clause. In WHERE, HAVING, ON and CASE WHEN the token after
+  the `)` tells an operand from a group of conditions: `(price - 100) > 0` compares an
+  expression, `(a = 1 OR b = 2)` stays a group. New `Sql\Ast\Expression\ParenthesizedNode`,
+  whose span covers the parentheses (`ParenthesizedNode::unwrap()` strips them). FqlPrinter
+  and SourcePrinter keep the parentheses as written, and a tree built without them gets the
+  ones precedence needs (`(a + b) * c`, `a - (b - c)`) instead of throwing
+  `UnprintableNodeException`.
+- **Unary minus.** `-price`, `-(a + b)`, `-SUM(price)`; NULL stays NULL. New
+  `Sql\Ast\Expression\UnaryMinusNode`. A minus before a number is part of the number, now
+  also after `*` (`price * -1` was a parse error) and with a space between (`- 5`).
+- **Arithmetic in CAST, IN and BETWEEN.** `CAST(price * 1.21 AS INT)`, `id IN (a + 1, 3)`,
+  `price BETWEEN 50 * 2 AND 300 - 1`; they took a single term before.
+- **Aggregates inside expressions, in HAVING and ORDER BY.** `ROUND(AVG(price), 2)`,
+  `SUM(price) / COUNT(*)` and `CASE WHEN COUNT(*) > 1 …` in SELECT, `HAVING COUNT(*) > 1`
+  without an alias (also for an aggregate the SELECT does not have, `HAVING SUM(price) > 500`)
+  and `ORDER BY MAX(price) DESC` failed with *Aggregate function … cannot be evaluated
+  row-by-row*. The grouping phase now computes them together with the SELECT aggregates,
+  under hidden keys of the group's row that never reach the result; an aggregate the SELECT
+  already has (`COUNT(id) AS n` and `HAVING COUNT(id) > 0`) is computed once. Without
+  GROUP BY such a query is one group, as with an aggregate SELECT field. An aggregate in
+  WHERE is still an error. The fluent `having('SUM(price * 2)', …)` works the same way. New
+  `Sql\Runtime\AggregateCall`.
+- **Lint rule `mixed-and-or`** (warning). FQL joins the conditions of a group from left to
+  right, so `a OR b AND c` means `(a OR b) AND c`, while SQL reads `a OR (b AND c)`. The rule
+  reports AND after OR (and AND or XOR after a looser operator) in one group without
+  parentheses; `a AND b OR c` reads the same in both and is not reported. Span: the
+  conditions of the group; params `operator` and `after` (`AND`, `OR`). How conditions are
+  evaluated does not change.
+- **The formatter keeps comments.** `SqlFormatter::format()` writes every comment of the
+  query next to the line it belonged to: a comment on its own line stays on its own line
+  before the clause or SELECT field that follows it (after the query when nothing follows),
+  a comment after code goes to the end of that clause's or field's line, after the field's
+  comma. A comment inside a clause (`WHERE a = 1 /* x */ AND b = 2`) moves to the end of the
+  clause's line. CTE bodies, subqueries and UNION parts keep their own comments.
+  `formatStatement()` (an AST without the source) is unchanged.
+
+### Changed
+
+- **A repeated clause is a parse error.** `WHERE a = 1 WHERE b = 2` silently replaced the
+  first WHERE, and so did a second FROM, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET (also an
+  OFFSET next to `LIMIT n, m`) or INTO. `ParseException` with kind `duplicate-clause`, the
+  clause in param `clause` and the span of the second keyword (`Duplicate WHERE clause: a
+  query has only one (join the conditions with AND or OR)`).
+- **Text after the end of the query is a parse error.** `SELECT … LIMIT 1 )` ignored the
+  stray `)`; context `statement (after the end of the query)`.
+- **DESCRIBE takes only a source.** `DESCRIBE json(a.json) WHERE id = 1` and
+  `DESCRIBE … LIMIT 2` described the whole source and ignored the clause; now they fail with
+  kind `unsupported-syntax`.
+- **GROUP BY a SELECT alias groups by the alias's expression.** `SELECT LOWER(name) AS n …
+  GROUP BY n` looked for a column `n`, which the source does not have, so every row fell into
+  one group; it groups by `LOWER(name)` now. An alias wins over a source column of the same
+  name, as in ORDER BY and HAVING. Grouping by the alias of an aggregate throws
+  `QueryLogicException` (`GROUP BY cannot use "n": it is the alias of an aggregate
+  function`).
+
 ## [3.7.0]
 
 > Reads Apache Parquet files: `FROM parquet(orders.parquet).*`, in pure PHP or natively with the

@@ -17,8 +17,10 @@ use FQL\Sql\Ast\Expression\FileQueryNode;
 use FQL\Sql\Ast\Expression\FunctionCallNode;
 use FQL\Sql\Ast\Expression\LiteralNode;
 use FQL\Sql\Ast\Expression\MatchAgainstNode;
+use FQL\Sql\Ast\Expression\ParenthesizedNode;
 use FQL\Sql\Ast\Expression\StarNode;
 use FQL\Sql\Ast\Expression\SubQueryNode;
+use FQL\Sql\Ast\Expression\UnaryMinusNode;
 use FQL\Sql\Ast\Expression\WholeRowNode;
 use FQL\Traits\Helpers\EnhancedNestedArrayAccessor;
 use FQL\Traits\Helpers\StringOperations;
@@ -66,6 +68,8 @@ final class ExpressionEvaluator
             $node instanceof WholeRowNode => $item,
             $node instanceof FunctionCallNode => $this->evaluateFunctionCall($node, $item, $resultItem),
             $node instanceof BinaryOpNode => $this->evaluateBinaryOp($node, $item, $resultItem),
+            $node instanceof ParenthesizedNode => $this->evaluate($node->expression, $item, $resultItem),
+            $node instanceof UnaryMinusNode => $this->evaluateUnaryMinus($node, $item, $resultItem),
             $node instanceof CastExpressionNode => $this->evaluateCast($node, $item, $resultItem),
             $node instanceof CaseExpressionNode => $this->evaluateCase($node, $item, $resultItem),
             $node instanceof MatchAgainstNode => $this->evaluateMatchAgainst($node, $item, $resultItem),
@@ -152,6 +156,14 @@ final class ExpressionEvaluator
     private function evaluateFunctionCall(FunctionCallNode $node, array $item, array $resultItem): mixed
     {
         if ($this->functions->isAggregate($node->name)) {
+            // Computed by the grouping phase under a hidden key of the group's row.
+            $key = AggregateCall::key($node);
+            if (array_key_exists($key, $item)) {
+                return $item[$key];
+            }
+            if (array_key_exists($key, $resultItem)) {
+                return $resultItem[$key];
+            }
             throw new Exception\QueryLogicException(sprintf(
                 'Aggregate function %s cannot be evaluated row-by-row. ' .
                 'Aggregates are handled by ExpressionAggregate in the grouping phase.',
@@ -190,6 +202,16 @@ final class ExpressionEvaluator
             BinaryOperator::DIVIDE => $right == 0 ? null : $left / $right,
             BinaryOperator::MODULO => $right == 0 ? null : $left % $right,
         };
+    }
+
+    /**
+     * @param array<int|string, mixed> $item
+     * @param array<int|string, mixed> $resultItem
+     */
+    private function evaluateUnaryMinus(UnaryMinusNode $node, array $item, array $resultItem): int|float|null
+    {
+        $value = $this->evaluate($node->operand, $item, $resultItem);
+        return $value === null ? null : -$this->coerceNumeric($value);
     }
 
     /**

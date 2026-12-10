@@ -14,7 +14,9 @@ use FQL\Sql\Ast\Expression\ExpressionNode;
 use FQL\Sql\Ast\Expression\FunctionCallNode;
 use FQL\Sql\Ast\Expression\LiteralNode;
 use FQL\Sql\Ast\Expression\MatchAgainstNode;
+use FQL\Sql\Ast\Expression\ParenthesizedNode;
 use FQL\Sql\Ast\Expression\StarNode;
+use FQL\Sql\Ast\Expression\UnaryMinusNode;
 use FQL\Sql\Ast\Expression\WhenBranchNode;
 use FQL\Sql\Ast\Node\OrderByItemNode;
 use FQL\Sql\Support\AliasPath;
@@ -102,6 +104,30 @@ final class ExpressionParser
     public function parsePrimary(TokenStream $stream): ExpressionNode
     {
         $token = $stream->peek();
+
+        // `(a + b) * c`: an expression in parentheses (a condition group in WHERE is
+        // told apart by the ConditionGroupParser before it gets here).
+        if ($token->type === TokenType::PAREN_OPEN) {
+            $stream->consume();
+            $inner = $this->parseExpression($stream);
+            $stream->expect(TokenType::PAREN_CLOSE);
+            return new ParenthesizedNode($inner, $token->position, $stream->spanFrom($token));
+        }
+
+        // Unary minus: `-price`, `-(a + b)`. A minus the tokenizer did not join with a
+        // number (`- 5`) still makes a negative number.
+        if ($token->type === TokenType::OP_MINUS) {
+            $stream->consume();
+            $next = $stream->peek();
+            if ($next->type === TokenType::NUMBER_LITERAL && !str_starts_with($next->raw, '-')) {
+                $stream->consume();
+                $value = Enum\Type::matchByString('-' . $next->value);
+                $type = is_float($value) ? Enum\Type::FLOAT : Enum\Type::INTEGER;
+                return new LiteralNode($value, $type, '-' . $next->raw, $token->position, $stream->spanFrom($token));
+            }
+            $operand = $this->parsePrimary($stream);
+            return new UnaryMinusNode($operand, $token->position, $stream->spanFrom($token));
+        }
 
         if ($token->type === TokenType::STAR) {
             $stream->consume();
@@ -361,7 +387,7 @@ final class ExpressionParser
     private function parseCastCall(TokenStream $stream, Token $nameToken): CastExpressionNode
     {
         $stream->expect(TokenType::PAREN_OPEN);
-        $value = $this->parsePrimary($stream);
+        $value = $this->parseExpression($stream);
         $stream->expect(TokenType::KEYWORD_AS);
         $typeToken = $stream->peek();
         // Type name is normally an IDENTIFIER (INT, VARCHAR, STRING, ...) but `NULL`,

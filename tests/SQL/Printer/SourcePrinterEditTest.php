@@ -587,20 +587,6 @@ class SourcePrinterEditTest extends TestCase
         );
     }
 
-    public function testRemovingARepeatedClauseRemovesEveryCopy(): void
-    {
-        $this->assertEdit(
-            'SELECT a FROM json(a.json) WHERE a = 1 WHERE b = 2',
-            fn (SelectStatementNode $a) => $a->withWhere(null),
-            'SELECT a FROM json(a.json)'
-        );
-        $this->assertEdit(
-            'SELECT a FROM json(a.json) WHERE a = 1 WHERE b = 2',
-            fn (SelectStatementNode $a) => $a->withWhere(self::where(self::cond('c', Operator::EQUAL, self::int(3)))),
-            'SELECT a FROM json(a.json) WHERE a = 1 WHERE c = 3'
-        );
-    }
-
     public function testIntoAndExplainAreAddedAndRemoved(): void
     {
         $this->assertEdit(
@@ -738,14 +724,17 @@ class SourcePrinterEditTest extends TestCase
         $printer->print($ast->withWhere(self::where(self::cond('a', Operator::EQUAL, self::str('it\'s "x"')))));
     }
 
-    public function testParenthesisedArithmeticIsRejected(): void
+    public function testArithmeticBuiltWithoutParenthesesGetsThem(): void
     {
         $printer = new SourcePrinter('SELECT a FROM json(a.json)');
-        $ast = $printer->original();
         $sum = new BinaryOpNode(self::col('a'), BinaryOperator::ADD, self::col('b'), self::pos());
+        $product = new BinaryOpNode($sum, BinaryOperator::MULTIPLY, self::col('c'), self::pos());
 
-        $this->expectException(UnprintableNodeException::class);
-        $printer->print($ast->withFields([self::fieldOf(new BinaryOpNode($sum, BinaryOperator::MULTIPLY, self::col('c'), self::pos()))]));
+        // Read back, the parentheses are a ParenthesizedNode; the text is what counts.
+        $this->assertSame(
+            'SELECT (a + b) * c FROM json(a.json)',
+            $printer->print($printer->original()->withFields([self::fieldOf($product)]))
+        );
     }
 
     // ---------------------------------------------------------------- helpers

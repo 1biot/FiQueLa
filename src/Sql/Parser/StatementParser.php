@@ -30,6 +30,18 @@ use FQL\Sql\Token\TokenType;
  */
 final class StatementParser
 {
+    /** Clauses a statement has at most once: token type => clause name for the error. */
+    private const SINGLE_CLAUSES = [
+        'KEYWORD_FROM' => 'FROM',
+        'KEYWORD_WHERE' => 'WHERE',
+        'KEYWORD_GROUP' => 'GROUP BY',
+        'KEYWORD_HAVING' => 'HAVING',
+        'KEYWORD_ORDER' => 'ORDER BY',
+        'KEYWORD_LIMIT' => 'LIMIT',
+        'KEYWORD_OFFSET' => 'OFFSET',
+        'KEYWORD_INTO' => 'INTO',
+    ];
+
     public function __construct(
         private readonly SelectClauseParser $selectParser,
         private readonly FromClauseParser $fromParser,
@@ -68,6 +80,13 @@ final class StatementParser
         $describeToken = $stream->consumeIf(TokenType::KEYWORD_DESCRIBE);
         if ($describeToken !== null) {
             $from = $this->fromParser->parseClause($stream, $describeToken);
+            if (!$stream->isAtEnd() && $stream->peekType() !== TokenType::PAREN_CLOSE) {
+                throw ParseException::unsupported(
+                    $stream->peek(),
+                    'DESCRIBE takes only a source: it describes every row of it, without other clauses',
+                    'DESCRIBE statement'
+                );
+            }
             return $this->buildStatement(
                 position: $startPosition,
                 span: $stream->spanFrom($startToken),
@@ -115,10 +134,22 @@ final class StatementParser
             // other merge into one span.
             $lastClause = null;
 
+            // Clauses a statement has only once, by name; a second one is a parse error
+            // instead of silently replacing the first.
+            /** @var array<string, true> $seen */
+            $seen = [];
+
             while (!$stream->isAtEnd() && $stream->peekType() !== TokenType::PAREN_CLOSE) {
                 $peek = $stream->peek();
                 $previousClause = $lastClause;
                 $lastClause = $peek->type;
+                $clause = self::SINGLE_CLAUSES[$peek->type->value] ?? null;
+                if ($clause !== null) {
+                    if (isset($seen[$clause])) {
+                        throw ParseException::duplicateClause($peek, $clause);
+                    }
+                    $seen[$clause] = true;
+                }
                 switch ($peek->type) {
                     case TokenType::KEYWORD_FROM:
                         $stream->consume();
@@ -157,6 +188,13 @@ final class StatementParser
                     case TokenType::KEYWORD_LIMIT:
                         $stream->consume();
                         $parsed = $this->limitParser->parseLimit($stream, $peek->position);
+                        if ($parsed->offset !== null) {
+                            // `LIMIT 10, 5` sets the offset as well.
+                            if (isset($seen['OFFSET'])) {
+                                throw ParseException::duplicateClause($peek, 'OFFSET');
+                            }
+                            $seen['OFFSET'] = true;
+                        }
                         // Preserve an offset that arrived via a preceding standalone
                         // OFFSET clause — `OFFSET 5 LIMIT 10` used to silently lose
                         // the offset because parseLimit returned a fresh node with

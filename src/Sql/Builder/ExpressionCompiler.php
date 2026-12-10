@@ -14,7 +14,9 @@ use FQL\Sql\Ast\Expression\ExpressionNode;
 use FQL\Sql\Ast\Expression\FunctionCallNode;
 use FQL\Sql\Ast\Expression\LiteralNode;
 use FQL\Sql\Ast\Expression\MatchAgainstNode;
+use FQL\Sql\Ast\Expression\ParenthesizedNode;
 use FQL\Sql\Ast\Expression\StarNode;
+use FQL\Sql\Ast\Expression\UnaryMinusNode;
 use FQL\Sql\Printer\FqlPrinter;
 use FQL\Sql\Printer\UnprintableNodeException;
 
@@ -63,6 +65,15 @@ final class ExpressionCompiler
                 $node->searchQuery,
                 $node->mode->value
             );
+        }
+        if ($node instanceof ParenthesizedNode) {
+            // Arithmetic is written as function calls here, so no parentheses are needed.
+            return $this->renderExpression($node->expression);
+        }
+        if ($node instanceof UnaryMinusNode) {
+            $operand = $this->renderExpression($node->operand);
+            // `--` would start a comment.
+            return (str_starts_with($operand, '-') ? '- ' : '-') . $operand;
         }
         if ($node instanceof BinaryOpNode) {
             return sprintf(

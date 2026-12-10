@@ -177,29 +177,27 @@ class ConditionsExpressionTest extends TestCase
         $this->assertSame([3], $this->ids($query));
     }
 
-    public function testHavingAggregateExpressionThrowsLikeFql(): void
+    public function testHavingAggregateExpressionWorksLikeFql(): void
     {
         $fql = sprintf(
             'SELECT cat, SUM(price * 2) AS total FROM json(%s).data GROUP BY cat HAVING SUM(price * 2) > 1000',
             self::$file
         );
-        try {
-            iterator_to_array(SqlProvider::compile($fql)->toQuery()->execute()->fetchAll());
-            $this->fail('FQL is expected to throw');
-        } catch (QueryLogicException $e) {
-            $fqlMessage = $e->getMessage();
-        }
+        $expected = iterator_to_array(SqlProvider::compile($fql)->toQuery()->execute()->fetchAll(), false);
+        $this->assertNotSame([], $expected);
 
-        $this->expectException(QueryLogicException::class);
-        $this->expectExceptionMessage($fqlMessage);
-        iterator_to_array(
-            $this->query()
-                ->select('cat')
-                ->sum('price * 2')->as('total')
-                ->groupBy('cat')
-                ->having('SUM(price * 2)', Operator::GREATER_THAN, 1000)
-                ->execute()
-                ->fetchAll()
+        $this->assertSame(
+            $expected,
+            iterator_to_array(
+                $this->query()
+                    ->select('cat')
+                    ->sum('price * 2')->as('total')
+                    ->groupBy('cat')
+                    ->having('SUM(price * 2)', Operator::GREATER_THAN, 1000)
+                    ->execute()
+                    ->fetchAll(),
+                false
+            )
         );
     }
 
