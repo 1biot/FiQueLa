@@ -18,14 +18,18 @@ use FQL\Sql\Ast\Expression\ExpressionNode;
 use FQL\Sql\Ast\Expression\FileQueryNode;
 use FQL\Sql\Ast\Expression\FunctionCallNode;
 use FQL\Sql\Ast\Expression\LiteralNode;
+use FQL\Sql\Ast\Expression\ParenthesizedNode;
+use FQL\Sql\Ast\Expression\UnaryMinusNode;
 use FQL\Sql\Ast\Expression\WholeRowNode;
 use FQL\Sql\Ast\Node\GroupByClauseNode;
 use FQL\Sql\Ast\Node\OrderByItemNode;
 use FQL\Sql\Ast\Node\SelectFieldNode;
+use FQL\Sql\Builder\ExpressionCompiler;
 use FQL\Sql\Compiler;
 use FQL\Sql\Printer\FqlPrinter;
 use FQL\Sql\Printer\KeywordCase;
 use FQL\Sql\Printer\UnprintableNodeException;
+use FQL\Sql\Provider;
 use FQL\Sql\Token\Position;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -179,16 +183,10 @@ class FqlPrinterTest extends TestCase
     {
         $p = Position::synthetic();
         $col = static fn (string $name): ColumnReferenceNode => new ColumnReferenceNode($name, $p);
-        $sum = new BinaryOpNode($col('a'), BinaryOperator::ADD, $col('b'), $p);
-        $difference = new BinaryOpNode($col('b'), BinaryOperator::SUBTRACT, $col('c'), $p);
         return [
-            '(a + b) * c' => [new BinaryOpNode($sum, BinaryOperator::MULTIPLY, $col('c'), $p)],
-            'a - (b - c)' => [new BinaryOpNode($col('a'), BinaryOperator::SUBTRACT, $difference, $p)],
-            'a * -5' => [new BinaryOpNode($col('a'), BinaryOperator::MULTIPLY, new LiteralNode(-5, Type::INTEGER, '', $p), $p)],
             'alias with backtick' => [new SelectFieldNode($col('a'), 'x`y', false, $p)],
             'column with backtick' => [$col('a`b')],
             'cast to TRUE' => [new CastExpressionNode($col('a'), Type::TRUE, $p)],
-            'IN with arithmetic' => [new ConditionExpressionNode($col('a'), Operator::IN, [$sum], $p)],
             'IS without type' => [new ConditionExpressionNode($col('a'), Operator::IS, $col('b'), $p)],
             'function named like a keyword' => [new FunctionCallNode('LEFT', [$col('a')], false, $p)],
             'empty GROUP BY' => [new GroupByClauseNode([], $p)],
@@ -199,6 +197,52 @@ class FqlPrinterTest extends TestCase
                 $p
             )],
         ];
+    }
+
+    /**
+     * @return array<string, array{AstNode, string}>
+     */
+    public static function arithmetic(): array
+    {
+        $p = Position::synthetic();
+        $col = static fn (string $name): ColumnReferenceNode => new ColumnReferenceNode($name, $p);
+        $sum = new BinaryOpNode($col('a'), BinaryOperator::ADD, $col('b'), $p);
+        $difference = new BinaryOpNode($col('b'), BinaryOperator::SUBTRACT, $col('c'), $p);
+        $product = new BinaryOpNode($col('b'), BinaryOperator::MULTIPLY, $col('c'), $p);
+        $minusFive = new LiteralNode(-5, Type::INTEGER, '-5', $p);
+        return [
+            '(a + b) * c' => [new BinaryOpNode($sum, BinaryOperator::MULTIPLY, $col('c'), $p), '(a + b) * c'],
+            'a - (b - c)' => [new BinaryOpNode($col('a'), BinaryOperator::SUBTRACT, $difference, $p), 'a - (b - c)'],
+            'a + b * c' => [new BinaryOpNode($col('a'), BinaryOperator::ADD, $product, $p), 'a + b * c'],
+            'a / (b * c)' => [new BinaryOpNode($col('a'), BinaryOperator::DIVIDE, $product, $p), 'a / (b * c)'],
+            'a * -5' => [new BinaryOpNode($col('a'), BinaryOperator::MULTIPLY, $minusFive, $p), 'a * -5'],
+            'a - -5' => [new BinaryOpNode($col('a'), BinaryOperator::SUBTRACT, $minusFive, $p), 'a - -5'],
+            'kept parentheses' => [new ParenthesizedNode($col('a'), $p), '(a)'],
+            '-a' => [new UnaryMinusNode($col('a'), $p), '-a'],
+            '-(a + b)' => [new UnaryMinusNode($sum, $p), '-(a + b)'],
+            '- -5' => [new UnaryMinusNode($minusFive, $p), '- -5'],
+            '- -a' => [new UnaryMinusNode(new UnaryMinusNode($col('a'), $p), $p), '- -a'],
+            'IN with arithmetic' => [new ConditionExpressionNode($col('a'), Operator::IN, [$sum, $minusFive], $p), 'a IN (a + b, -5)'],
+            'BETWEEN with arithmetic' => [
+                new ConditionExpressionNode($col('a'), Operator::BETWEEN, [$sum, $product], $p),
+                'a BETWEEN a + b AND b * c',
+            ],
+            'CAST of arithmetic' => [new CastExpressionNode($sum, Type::INTEGER, $p), 'CAST(a + b AS INT)'],
+        ];
+    }
+
+    #[DataProvider('arithmetic')]
+    public function testArithmeticGetsTheParenthesesItNeeds(AstNode $node, string $expected): void
+    {
+        $printed = (new FqlPrinter())->print($node);
+        $this->assertSame($expected, $printed);
+        if ($node instanceof ExpressionNode && !$node instanceof ConditionExpressionNode) {
+            // Read back, it is the same value (the parentheses become ParenthesizedNode).
+            $this->assertSame(
+                (new ExpressionCompiler())->renderExpression($node),
+                (new ExpressionCompiler())->renderExpression(Provider::parseExpression($printed))
+            );
+        }
     }
 
     #[DataProvider('unprintable')]

@@ -77,8 +77,23 @@ class Stream extends ResultsProvider implements Aggregable
         private ?ExplainCollector $collector = null,
         private readonly ?string $fromAlias = null,
     ) {
+        $this->groupByExpressions = $this->resolveGroupByAliases();
+        $this->hiddenAggregates = $this->collectHiddenAggregates();
         $this->validateDistinctOrderings();
     }
+
+    /**
+     * Aggregates written inside an expression – in SELECT (`ROUND(AVG(price), 2)`),
+     * HAVING (`COUNT(*) > 1`) or ORDER BY (`MAX(price)`) – keyed by their hidden key.
+     * The grouping phase computes them with the SELECT aggregates and keeps them in
+     * the group's row until the output.
+     *
+     * @var array<string, AggregateSpec>
+     */
+    private readonly array $hiddenAggregates;
+
+    /** @var array<int, \FQL\Sql\Ast\Expression\ExpressionNode> GROUP BY with SELECT aliases resolved */
+    private readonly array $groupByExpressions;
 
     private string $collectorPrefix = '';
 
@@ -972,6 +987,16 @@ class Stream extends ResultsProvider implements Aggregable
             $this->removeNestedValue($item, $excludedField);
         }
 
+        // Aggregates computed for an expression, HAVING or ORDER BY (and copied
+        // by `*` from the group's row) are not part of the result.
+        if ($this->hiddenAggregates !== []) {
+            foreach (array_keys($item) as $key) {
+                if (\FQL\Sql\Runtime\AggregateCall::isKey($key)) {
+                    unset($item[$key]);
+                }
+            }
+        }
+
         return $item;
     }
 
@@ -1255,7 +1280,13 @@ class Stream extends ResultsProvider implements Aggregable
             $aggregatedItem[$finalField] = $class::finalize($accumulator);
         }
 
-        return $this->applySelect($aggregatedItem);
+        $result = $this->applySelect($aggregatedItem);
+        // HAVING and ORDER BY read the hidden aggregates from the output row;
+        // applyExcludeFromSelect() removes them.
+        foreach ($this->hiddenAggregates as $key => $spec) {
+            $result[$key] = $aggregatedItem[$key];
+        }
+        return $result;
     }
 
     /**
@@ -1273,7 +1304,61 @@ class Stream extends ResultsProvider implements Aggregable
                 $specs[$finalField] = $aggregate;
             }
         }
-        return $specs;
+        return $specs + $this->hiddenAggregates;
+    }
+
+    /**
+     * @return array<string, AggregateSpec>
+     */
+    private function collectHiddenAggregates(): array
+    {
+        $expressions = [];
+        foreach ($this->selectedFields as $fieldData) {
+            if ($fieldData['aggregate'] === null && $fieldData['expression'] !== null) {
+                $expressions[] = $fieldData['expression'];
+            }
+        }
+        array_push($expressions, ...self::conditionExpressions($this->havings));
+        foreach ($this->orderings as $entry) {
+            $expressions[] = $entry['expression'];
+        }
+
+        $hidden = [];
+        foreach ($expressions as $expression) {
+            foreach (\FQL\Sql\Runtime\AggregateCall::findIn($expression) as $call) {
+                // COLLECT_OBJECT needs its SELECT-level options; it stays a SELECT field.
+                if (strtoupper($call->name) === 'COLLECT_OBJECT') {
+                    continue;
+                }
+                $hidden[\FQL\Sql\Runtime\AggregateCall::key($call)] ??= \FQL\Sql\Runtime\AggregateCall::spec($call);
+            }
+        }
+        return $hidden;
+    }
+
+    /**
+     * The expressions of a condition group built from FQL (ExpressionCondition),
+     * nested groups included.
+     *
+     * @return list<\FQL\Sql\Ast\Expression\ExpressionNode>
+     */
+    private static function conditionExpressions(\FQL\Conditions\GroupCondition $group): array
+    {
+        $expressions = [];
+        foreach ($group->getConditions() as $envelope) {
+            $condition = $envelope->condition;
+            if ($condition instanceof \FQL\Conditions\GroupCondition) {
+                array_push($expressions, ...self::conditionExpressions($condition));
+            } elseif ($condition instanceof \FQL\Conditions\ExpressionCondition) {
+                $expressions[] = $condition->left;
+                foreach (is_array($condition->right) ? $condition->right : [$condition->right] as $right) {
+                    if ($right instanceof \FQL\Sql\Ast\Expression\ExpressionNode) {
+                        $expressions[] = $right;
+                    }
+                }
+            }
+        }
+        return $expressions;
     }
 
     /**
@@ -1599,12 +1684,43 @@ class Stream extends ResultsProvider implements Aggregable
     {
         $evaluator = $this->expressionEvaluator();
         $keyParts = [];
-        foreach ($this->groupByFields as $field) {
+        foreach ($this->groupByExpressions as $field) {
             $value = $evaluator->evaluate($field, $item);
             $keyParts[] = $value ?? '';
         }
 
         return implode('|', $keyParts);
+    }
+
+    /**
+     * The GROUP BY fields as they are evaluated on each input row: a bare name that
+     * is a SELECT alias stands for the alias's expression (`SELECT LOWER(name) AS n …
+     * GROUP BY n` groups by `LOWER(name)`), as ORDER BY and HAVING already read aliases.
+     * An alias wins over a source column of the same name. Grouping by the alias of an
+     * aggregate is an error.
+     *
+     * @return array<int, \FQL\Sql\Ast\Expression\ExpressionNode>
+     * @throws Exception\QueryLogicException
+     */
+    private function resolveGroupByAliases(): array
+    {
+        $resolved = [];
+        foreach ($this->groupByFields as $field) {
+            $name = $field instanceof \FQL\Sql\Ast\Expression\ColumnReferenceNode ? $field->name : null;
+            $selected = $name !== null ? ($this->selectedFields[$name] ?? null) : null;
+            if ($selected === null || !$selected['alias']) {
+                $resolved[] = $field;
+                continue;
+            }
+            if ($selected['aggregate'] !== null) {
+                throw new Exception\QueryLogicException(sprintf(
+                    'GROUP BY cannot use "%s": it is the alias of an aggregate function',
+                    $name
+                ));
+            }
+            $resolved[] = $selected['expression'] ?? $field;
+        }
+        return $resolved;
     }
 
     private function hasPhase(string $phase): bool
@@ -1641,6 +1757,9 @@ class Stream extends ResultsProvider implements Aggregable
 
     public function isGroupable(): bool
     {
+        if ($this->hiddenAggregates !== []) {
+            return true;
+        }
         foreach ($this->selectedFields as $data) {
             // Any aggregate registered on a SELECT field forces the grouping phase
             // so it gets a chance to accumulate and finalize over the full stream.

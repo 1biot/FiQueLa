@@ -68,10 +68,17 @@ final class Parser
     }
 
     /**
+     * Parses one statement, which must take the whole input: a token after its end
+     * (a stray `)`) is a parse error instead of being ignored.
+     *
      * @throws ParseException
      */
     public function parse(TokenStream $stream): SelectStatementNode
     {
-        return $this->statementParser->parse($stream);
+        $statement = $this->statementParser->parse($stream);
+        if (!$stream->isAtEnd()) {
+            throw ParseException::context($stream->peek(), 'statement (after the end of the query)');
+        }
+        return $statement;
     }
 }

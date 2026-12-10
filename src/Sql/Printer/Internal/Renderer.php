@@ -8,7 +8,6 @@ use FQL\Enum\Type;
 use FQL\Query\FileQuery;
 use FQL\Sql\Ast\AstNode;
 use FQL\Sql\Ast\ExplainMode;
-use FQL\Sql\Ast\Expression\BinaryOperator;
 use FQL\Sql\Ast\Expression\BinaryOpNode;
 use FQL\Sql\Ast\Expression\CaseExpressionNode;
 use FQL\Sql\Ast\Expression\CastExpressionNode;
@@ -22,8 +21,10 @@ use FQL\Sql\Ast\Expression\FileQueryNode;
 use FQL\Sql\Ast\Expression\FunctionCallNode;
 use FQL\Sql\Ast\Expression\LiteralNode;
 use FQL\Sql\Ast\Expression\MatchAgainstNode;
+use FQL\Sql\Ast\Expression\ParenthesizedNode;
 use FQL\Sql\Ast\Expression\StarNode;
 use FQL\Sql\Ast\Expression\SubQueryNode;
+use FQL\Sql\Ast\Expression\UnaryMinusNode;
 use FQL\Sql\Ast\Expression\WhenBranchNode;
 use FQL\Sql\Ast\HasSpan;
 use FQL\Sql\Ast\JoinType;
@@ -165,6 +166,9 @@ final class Renderer
             $e instanceof ConditionExpressionNode
                 => $this->condition($e, $c instanceof ConditionExpressionNode ? $c : null),
             $e instanceof BinaryOpNode => $this->binary($e, $c instanceof BinaryOpNode ? $c : null),
+            $e instanceof ParenthesizedNode
+                => $this->parenthesized($e, $c instanceof ParenthesizedNode ? $c : null),
+            $e instanceof UnaryMinusNode => $this->unaryMinus($e, $c instanceof UnaryMinusNode ? $c : null),
             $e instanceof FunctionCallNode => $this->functionCall($e, $c instanceof FunctionCallNode ? $c : null),
             $e instanceof CastExpressionNode => $this->cast($e, $c instanceof CastExpressionNode ? $c : null),
             $e instanceof MatchAgainstNode => $this->matchAgainst($e, $c instanceof MatchAgainstNode ? $c : null),
@@ -1117,7 +1121,7 @@ final class Renderer
             $parts[] = self::part($typeKey, $this->keep($cParts, $typeKey, $this->isTypeName($right, $e)));
         } elseif (is_array($right) && $isList) {
             foreach ($right as $value) {
-                $this->assertPrimary($value, $e);
+                $this->assertOperand($value, $e);
             }
             $parts[] = self::part('(', '(', false, true);
             $parts[] = self::part('values', $this->renderList(
@@ -1132,8 +1136,8 @@ final class Renderer
                 throw new UnprintableNodeException('BETWEEN needs exactly two bounds', $e);
             }
             [$min, $max] = array_values($right);
-            $this->assertPrimary($min, $e);
-            $this->assertPrimary($max, $e);
+            $this->assertOperand($min, $e);
+            $this->assertOperand($max, $e);
             $cBounds = is_array($cRight) ? array_values($cRight) : [];
             $parts[] = self::part('min', $this->node($min, $cBounds[0] ?? null));
             $parts[] = self::part('AND', $this->keep($cParts, 'AND', $this->kw('AND')));
@@ -1222,14 +1226,10 @@ final class Renderer
         $this->assertOperand($e->left, $e);
         $this->assertOperand($e->right, $e);
         $precedence = $e->operator->precedence();
-        // FQL has no parentheses in arithmetic: the tree must match left-associative
-        // precedence parsing exactly.
-        if ($e->left instanceof BinaryOpNode && $e->left->operator->precedence() < $precedence) {
-            throw new UnprintableNodeException('FQL cannot write (a + b) * c: arithmetic has no parentheses', $e);
-        }
-        if ($e->right instanceof BinaryOpNode && $e->right->operator->precedence() <= $precedence) {
-            throw new UnprintableNodeException('FQL cannot write a - (b - c): arithmetic has no parentheses', $e);
-        }
+        // A tree built without ParenthesizedNode gets the parentheses precedence needs:
+        // `(a + b) * c`, `a - (b - c)` (arithmetic is left-associative).
+        $wrapLeft = $e->left instanceof BinaryOpNode && $e->left->operator->precedence() < $precedence;
+        $wrapRight = $e->right instanceof BinaryOpNode && $e->right->operator->precedence() <= $precedence;
 
         $cParts = null;
         $left = $c !== null ? self::spanOf($c->left) : null;
@@ -1242,15 +1242,53 @@ final class Renderer
             }
         }
         $opKey = 'op:' . $e->operator->value;
+        $leftText = $this->node($e->left, $c?->left);
         $rightText = $this->node($e->right, $c?->right);
-        if ($e->operator === BinaryOperator::MULTIPLY && preg_match('/^[-+]\d/', $rightText) === 1) {
-            throw new UnprintableNodeException('FQL cannot write a signed number right after *', $e);
+        return $this->join([
+            self::part('left', $wrapLeft ? '(' . $leftText . ')' : $leftText),
+            self::part($opKey, $this->keep($cParts, $opKey, $e->operator->value)),
+            self::part('right', $wrapRight ? '(' . $rightText . ')' : $rightText),
+        ], $cParts);
+    }
+
+    private function parenthesized(ParenthesizedNode $e, ?ParenthesizedNode $c): string
+    {
+        $this->assertOperand($e->expression, $e);
+        $cParts = null;
+        if ($c !== null && $c->span !== null && ($inner = self::spanOf($c->expression)) !== null) {
+            $own = $this->ownTokens($c->span, [$inner]);
+            if (count($own) === 2) {
+                $cParts = ['(' => self::tokenSpan($own[0]), 'inner' => $inner, ')' => self::tokenSpan($own[1])];
+            }
         }
         return $this->join([
-            self::part('left', $this->node($e->left, $c?->left)),
-            self::part($opKey, $this->keep($cParts, $opKey, $e->operator->value)),
-            self::part('right', $rightText),
+            self::part('(', '(', false, true),
+            self::part('inner', $this->node($e->expression, $c?->expression)),
+            self::part(')', ')', true),
         ], $cParts);
+    }
+
+    private function unaryMinus(UnaryMinusNode $e, ?UnaryMinusNode $c): string
+    {
+        $this->assertOperand($e->operand, $e);
+        // The original gap after `-` (a space, a comment), or none.
+        $gap = '';
+        if ($c !== null && $c->span !== null && ($operand = self::spanOf($c->operand)) !== null) {
+            $own = $this->ownTokens($c->span, [$operand]);
+            if (count($own) === 1) {
+                $gap = $this->gapText(self::tokenSpan($own[0])->end, $operand->start);
+            }
+        }
+        $operandText = $this->node($e->operand, $c?->operand);
+        if ($e->operand instanceof BinaryOpNode) {
+            $operandText = '(' . $operandText . ')';
+        }
+        // Not through join(), which puts a space between `-` and a word; `- -a` keeps
+        // one, `--` would start a comment.
+        if ($gap === '' && str_starts_with($operandText, '-')) {
+            $gap = ' ';
+        }
+        return '-' . $gap . $operandText;
     }
 
     private function functionCall(FunctionCallNode $e, ?FunctionCallNode $c): string
@@ -1308,7 +1346,7 @@ final class Renderer
 
     private function cast(CastExpressionNode $e, ?CastExpressionNode $c): string
     {
-        $this->assertPrimary($e->value, $e);
+        $this->assertOperand($e->value, $e);
         $typeName = match ($e->targetType) {
             Type::INTEGER => 'INT',
             Type::FLOAT => 'DOUBLE',
@@ -1562,20 +1600,6 @@ final class Renderer
         ) {
             throw new UnprintableNodeException(
                 sprintf('%s cannot be used as an operand in FQL', $node::class),
-                $parent
-            );
-        }
-    }
-
-    /**
-     * A single term (IN values, BETWEEN bounds, CAST value): no arithmetic.
-     */
-    private function assertPrimary(AstNode $node, AstNode $parent): void
-    {
-        $this->assertOperand($node, $parent);
-        if ($node instanceof BinaryOpNode) {
-            throw new UnprintableNodeException(
-                'Arithmetic is not allowed here in FQL (IN list, BETWEEN, CAST)',
                 $parent
             );
         }

@@ -140,9 +140,9 @@ final class ConditionParser
         $stream->expect(TokenType::PAREN_OPEN);
         $values = [];
         if ($stream->peekType() !== TokenType::PAREN_CLOSE) {
-            $values[] = $this->expressionParser->parsePrimary($stream);
+            $values[] = $this->expressionParser->parseExpression($stream);
             while ($stream->consumeIf(TokenType::COMMA) !== null) {
-                $values[] = $this->expressionParser->parsePrimary($stream);
+                $values[] = $this->expressionParser->parseExpression($stream);
             }
         }
         $stream->expect(TokenType::PAREN_CLOSE);
@@ -155,9 +155,9 @@ final class ConditionParser
      */
     private function parseBetween(TokenStream $stream): array
     {
-        $min = $this->expressionParser->parsePrimary($stream);
+        $min = $this->expressionParser->parseExpression($stream);
         $stream->expect(TokenType::KEYWORD_AND);
-        $max = $this->expressionParser->parsePrimary($stream);
+        $max = $this->expressionParser->parseExpression($stream);
         return [$min, $max];
     }
 

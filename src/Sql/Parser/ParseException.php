@@ -18,9 +18,10 @@ use FQL\Sql\Token\TokenType;
  * ` at line X, column Y` suffix, and params:
  *
  *  - `kind`: `unexpected-token`, `unexpected-character`, `unexpected-operator`,
- *    `unterminated-string`, `unterminated-identifier`, `unterminated-comment` or
+ *    `unterminated-string`, `unterminated-identifier`, `unterminated-comment`,
  *    `unsupported-syntax` (valid-looking syntax the language does not support,
- *    see {@see unsupported()});
+ *    see {@see unsupported()}) or `duplicate-clause` (a clause written twice, see
+ *    {@see duplicateClause()}, with the clause in param `clause`);
  *  - `token` / `tokenType`: the offending text and its token type (`EOF` at the end
  *    of the input and for errors the tokenizer raises);
  *  - `expected`: token types that would have been accepted (may be empty);
@@ -79,6 +80,27 @@ class ParseException extends Exception\UnexpectedValueException
             $reason . ' at ' . $actual->position,
             $reason,
             ['kind' => 'unsupported-syntax', 'context' => $context]
+        );
+    }
+
+    /**
+     * A clause a query has only once (`WHERE`, `GROUP BY`, `LIMIT`…) written a second
+     * time. The span covers the keyword of the second one; kind `duplicate-clause`,
+     * param `clause`.
+     */
+    public static function duplicateClause(Token $keyword, string $clause): self
+    {
+        $reason = sprintf('Duplicate %s clause: a query has only one', $clause);
+        if ($clause === 'WHERE' || $clause === 'HAVING') {
+            $reason .= ' (join the conditions with AND or OR)';
+        }
+
+        return new self(
+            $keyword,
+            [],
+            $reason . ' at ' . $keyword->position,
+            $reason,
+            ['kind' => 'duplicate-clause', 'clause' => $clause, 'context' => 'statement']
         );
     }
 

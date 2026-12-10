@@ -189,12 +189,24 @@ SELECT * FROM csv(users.csv).* WHERE LOWER(email) LIKE "%@example.com"
 -- arithmetic in WHERE
 SELECT * FROM csv(orders.csv).* WHERE price * (1 + vat_rate) > 1000
 
+-- parentheses and a unary minus
+SELECT name, (price - cost) * 1.21 AS margin, -qty AS returned
+
 -- aggregate expression in HAVING
 SELECT brand, SUM(price * qty) AS revenue
 FROM csv(items.csv).*
 GROUP BY brand
 HAVING SUM(price * qty) > 50000
+
+-- aggregates inside expressions, in HAVING and ORDER BY without an alias
+SELECT brand, ROUND(AVG(price), 2) AS avg_price
+FROM csv(items.csv).*
+GROUP BY brand
+HAVING COUNT(*) > 1
+ORDER BY MAX(price) DESC
 ```
+
+FQL joins the conditions of a group from left to right: `a OR b AND c` means `(a OR b) AND c`, not `a OR (b AND c)` as in SQL. Use parentheses when you mix `AND` and `OR`; the linter warns about it (`mixed-and-or`).
 
 ### Aggregation
 

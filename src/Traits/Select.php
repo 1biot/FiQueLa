@@ -789,34 +789,12 @@ trait Select
             throw new Exception\QueryLogicException('SELECT is not allowed in DESCRIBE mode');
         }
 
-        $name = strtoupper($call->name);
-        $class = FunctionRegistry::getAggregate($name);
-        if ($class === null) {
-            throw new Exception\UnexpectedValueException(
-                sprintf('Aggregate function "%s" is not registered', $name)
-            );
-        }
+        $spec = Sql\Runtime\AggregateCall::spec($call);
+        $expression = $spec['expression'];
+        $options = $spec['options'];
 
-        $args = $call->arguments;
-        $expression = $args[0] ?? new \FQL\Sql\Ast\Expression\StarNode(Position::synthetic());
-
-        // Reject nonsensical COUNT(DISTINCT *) early — the Count aggregate treats
-        // the star value as identical across rows, which would always return 1.
-        if (
-            $name === 'COUNT'
-            && $call->distinct
-            && $expression instanceof \FQL\Sql\Ast\Expression\StarNode
-        ) {
-            throw new Exception\InvalidArgumentException('DISTINCT is not supported with COUNT(*)');
-        }
-
-        $options = ['distinct' => $call->distinct];
-        if ($name === 'GROUP_CONCAT' && isset($args[1]) && $args[1] instanceof LiteralNode) {
-            $options['separator'] = (string) $args[1]->value;
-        }
-
-        if ($name === 'COLLECT_OBJECT') {
-            $node = $args[0] ?? null;
+        if (strtoupper($call->name) === 'COLLECT_OBJECT') {
+            $node = $call->arguments[0] ?? null;
             if (!$node instanceof \FQL\Sql\Ast\Expression\CollectObjectExpressionNode) {
                 throw new Exception\UnexpectedValueException(
                     'COLLECT_OBJECT requires a CollectObjectExpressionNode argument'
@@ -834,12 +812,8 @@ trait Select
             $expression = new \FQL\Sql\Ast\Expression\WholeRowNode(Position::synthetic());
         }
 
-        /** @var AggregateSpec $spec */
-        $spec = [
-            'class' => $class,
-            'expression' => $expression,
-            'options' => $options,
-        ];
+        $spec['expression'] = $expression;
+        $spec['options'] = $options;
 
         $compiler = new ExpressionCompiler();
         $rendered = $originField ?? $compiler->renderExpression($call);

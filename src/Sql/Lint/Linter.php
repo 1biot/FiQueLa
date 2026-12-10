@@ -7,6 +7,7 @@ use FQL\Sql\Lint\Rule\DuplicateAliasRule;
 use FQL\Sql\Lint\Rule\FileNotFoundRule;
 use FQL\Sql\Lint\Rule\FileOutsideBaseRule;
 use FQL\Sql\Lint\Rule\MissingFromRule;
+use FQL\Sql\Lint\Rule\MixedAndOrRule;
 use FQL\Sql\Lint\Rule\UnknownFunctionRule;
 use FQL\Sql\Parser\ParseException;
 
@@ -22,7 +23,8 @@ use FQL\Sql\Parser\ParseException;
  *
  * Rule set is fixed at construction time — the default set covers the issues
  * that can't be detected by simply trying to execute the query: unknown
- * function names, duplicate SELECT aliases, missing FROM, and optionally
+ * function names, duplicate SELECT aliases, missing FROM, AND after OR without
+ * parentheses (FQL reads conditions from left to right), and optionally
  * filesystem-level file existence.
  */
 final class Linter
@@ -47,6 +49,7 @@ final class Linter
             new UnknownFunctionRule(),
             new DuplicateAliasRule(),
             new MissingFromRule(),
+            new MixedAndOrRule(),
             new FileNotFoundRule(),
             new FileOutsideBaseRule(),
         ];
