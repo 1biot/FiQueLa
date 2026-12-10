@@ -3,6 +3,7 @@
 namespace Results;
 
 use FQL\Exception\QueryLogicException;
+use FQL\Results\Stream;
 use FQL\Sql\Provider;
 use PHPUnit\Framework\TestCase;
 
@@ -42,6 +43,24 @@ class AggregateExpressionTest extends TestCase
     {
         $sql = str_replace('{f}', 'json(' . self::$file . ').data', $sql);
         return iterator_to_array(Provider::compile($sql)->toQuery()->execute()->fetchAll(), false);
+    }
+
+    /**
+     * The aggregates the grouping phase keeps an accumulator for, hidden keys as `hidden:…`.
+     *
+     * @return list<string>
+     */
+    private function accumulated(string $sql): array
+    {
+        $sql = str_replace('{f}', 'json(' . self::$file . ').data', $sql);
+        $results = Provider::compile($sql)->toQuery()->execute(Stream::class);
+        $this->assertInstanceOf(Stream::class, $results);
+        $specs = (new \ReflectionMethod(Stream::class, 'getAggregateSpecs'))->invoke($results);
+        $this->assertIsArray($specs);
+        return array_map(
+            static fn (int|string $key): string => str_replace("\0aggregate:", 'hidden:', (string) $key),
+            array_keys($specs)
+        );
     }
 
     public function testHavingWithAnAggregateWithoutAnAlias(): void
@@ -124,5 +143,41 @@ class AggregateExpressionTest extends TestCase
         $this->expectException(QueryLogicException::class);
         $this->expectExceptionMessage('Aggregate function COUNT cannot be evaluated row-by-row');
         $this->fql('SELECT cat FROM {f} WHERE COUNT(*) > 1');
+    }
+
+    public function testAnAggregateTheSelectHasIsAccumulatedOnce(): void
+    {
+        $sql = 'SELECT cat, COUNT(price) AS n, SUM(price) AS s FROM {f} GROUP BY cat'
+            . ' HAVING count(price) > 1 ORDER BY SUM(price) DESC';
+        $this->assertSame(
+            [['cat' => 'a', 'n' => 2, 's' => 800], ['cat' => 'b', 'n' => 3, 's' => 350]],
+            $this->fql($sql)
+        );
+        $this->assertSame(['n', 's'], $this->accumulated($sql));
+    }
+
+    public function testASelectExpressionReadsTheSelectAggregate(): void
+    {
+        $sql = 'SELECT cat, AVG(price) AS a, ROUND(AVG(price), 2) AS r FROM {f} GROUP BY cat';
+        $this->assertEquals([400, 116.67, 1000], array_column($this->fql($sql), 'r'));
+        $this->assertSame(['a'], $this->accumulated($sql));
+    }
+
+    public function testAggregatesThatComputeSomethingElseAreAccumulatedApart(): void
+    {
+        $sql = 'SELECT cat, COUNT(cat) AS n, COUNT(DISTINCT cat) + 0 AS d,'
+            . ' GROUP_CONCAT(id, ";") AS g, LOWER(GROUP_CONCAT(id, ",")) AS h'
+            . ' FROM {f} GROUP BY cat HAVING COUNT(*) > 1';
+        $this->assertSame(
+            [
+                ['cat' => 'a', 'n' => 2, 'd' => 1, 'g' => '1;3', 'h' => '1,3'],
+                ['cat' => 'b', 'n' => 3, 'd' => 1, 'g' => '2;4;5', 'h' => '2,4,5'],
+            ],
+            $this->fql($sql)
+        );
+        $this->assertSame(
+            ['n', 'g', 'hidden:COUNT(DISTINCT cat)', 'hidden:GROUP_CONCAT(id, ",")', 'hidden:COUNT(*)'],
+            $this->accumulated($sql)
+        );
     }
 }

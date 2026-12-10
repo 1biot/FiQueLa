@@ -26,9 +26,10 @@
   without an alias (also for an aggregate the SELECT does not have, `HAVING SUM(price) > 500`)
   and `ORDER BY MAX(price) DESC` failed with *Aggregate function … cannot be evaluated
   row-by-row*. The grouping phase now computes them together with the SELECT aggregates,
-  under hidden keys of the group's row that never reach the result. Without GROUP BY such a
-  query is one group, as with an aggregate SELECT field. An aggregate in WHERE is still an
-  error. The fluent `having('SUM(price * 2)', …)` works the same way. New
+  under hidden keys of the group's row that never reach the result; an aggregate the SELECT
+  already has (`COUNT(id) AS n` and `HAVING COUNT(id) > 0`) is computed once. Without
+  GROUP BY such a query is one group, as with an aggregate SELECT field. An aggregate in
+  WHERE is still an error. The fluent `having('SUM(price * 2)', …)` works the same way. New
   `Sql\Runtime\AggregateCall`.
 - **Lint rule `mixed-and-or`** (warning). FQL joins the conditions of a group from left to
   right, so `a OR b AND c` means `(a OR b) AND c`, while SQL reads `a OR (b AND c)`. The rule

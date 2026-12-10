@@ -19,7 +19,9 @@ use FQL\Sql\Token\Position;
  * inside an expression – `ROUND(AVG(price), 2)` in SELECT, `COUNT(*) > 1` in HAVING,
  * `MAX(price)` in ORDER BY – is computed in the same pass under a hidden key of the
  * group's row ({@see key()}), where {@see ExpressionEvaluator} reads it; the hidden
- * keys never reach the result.
+ * keys never reach the result. When the SELECT already has the same aggregate
+ * ({@see signature()}), the hidden key gets that field's value instead of a second
+ * accumulator.
  *
  * @phpstan-import-type AggregateSpec from \FQL\Traits\Select
  */
@@ -49,9 +51,25 @@ final class AggregateCall
         return $key;
     }
 
-    public static function isKey(int|string $key): bool
+    /**
+     * What an aggregate computes for a group: specs with the same signature give the
+     * same value, so one accumulator serves both (`COUNT(id) AS n` in SELECT and
+     * `COUNT(id)` in HAVING). The function, its options and its argument decide:
+     * `COUNT(*)` and `COUNT(id)` differ (NULLs), as do `COUNT(DISTINCT id)` and
+     * `COUNT(id)`, or GROUP_CONCAT with another separator. Null for COLLECT_OBJECT,
+     * whose options hold its inner SELECT.
+     *
+     * @param AggregateSpec $spec
+     */
+    public static function signature(array $spec): ?string
     {
-        return is_string($key) && str_starts_with($key, self::KEY_PREFIX);
+        $options = $spec['options'];
+        if (isset($options['selectItems'])) {
+            return null;
+        }
+        ksort($options);
+        return $spec['class'] . "\0" . json_encode($options, JSON_THROW_ON_ERROR) . "\0"
+            . (new ExpressionCompiler())->renderExpression($spec['expression']);
     }
 
     /**

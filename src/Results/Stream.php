@@ -78,7 +78,8 @@ class Stream extends ResultsProvider implements Aggregable
         private readonly ?string $fromAlias = null,
     ) {
         $this->groupByExpressions = $this->resolveGroupByAliases();
-        $this->hiddenAggregates = $this->collectHiddenAggregates();
+        [$this->hiddenAggregates, $this->hiddenAggregateAliases] = $this->collectHiddenAggregates();
+        $this->hiddenKeys = array_keys($this->hiddenAggregates + $this->hiddenAggregateAliases);
         $this->validateDistinctOrderings();
     }
 
@@ -91,6 +92,18 @@ class Stream extends ResultsProvider implements Aggregable
      * @var array<string, AggregateSpec>
      */
     private readonly array $hiddenAggregates;
+
+    /**
+     * Hidden aggregates the SELECT already computes (`HAVING COUNT(id) > 0` next to
+     * `COUNT(id) AS n`): hidden key => SELECT field whose value it takes, without an
+     * accumulator of its own.
+     *
+     * @var array<string, string>
+     */
+    private readonly array $hiddenAggregateAliases;
+
+    /** @var list<string> every hidden key of a group's row, removed before output */
+    private readonly array $hiddenKeys;
 
     /** @var array<int, \FQL\Sql\Ast\Expression\ExpressionNode> GROUP BY with SELECT aliases resolved */
     private readonly array $groupByExpressions;
@@ -989,12 +1002,8 @@ class Stream extends ResultsProvider implements Aggregable
 
         // Aggregates computed for an expression, HAVING or ORDER BY (and copied
         // by `*` from the group's row) are not part of the result.
-        if ($this->hiddenAggregates !== []) {
-            foreach (array_keys($item) as $key) {
-                if (\FQL\Sql\Runtime\AggregateCall::isKey($key)) {
-                    unset($item[$key]);
-                }
-            }
+        foreach ($this->hiddenKeys as $key) {
+            unset($item[$key]);
         }
 
         return $item;
@@ -1279,11 +1288,17 @@ class Stream extends ResultsProvider implements Aggregable
             $accumulator = $groupState['accumulators'][$finalField] ?? $class::initial($spec['options']);
             $aggregatedItem[$finalField] = $class::finalize($accumulator);
         }
+        // A hidden aggregate the SELECT already computes takes the SELECT field's
+        // value, before applySelect() so that SELECT expressions can read it too
+        // (`ROUND(AVG(price), 2)` next to `AVG(price) AS a`).
+        foreach ($this->hiddenAggregateAliases as $key => $field) {
+            $aggregatedItem[$key] = $aggregatedItem[$field];
+        }
 
         $result = $this->applySelect($aggregatedItem);
         // HAVING and ORDER BY read the hidden aggregates from the output row;
         // applyExcludeFromSelect() removes them.
-        foreach ($this->hiddenAggregates as $key => $spec) {
+        foreach ($this->hiddenKeys as $key) {
             $result[$key] = $aggregatedItem[$key];
         }
         return $result;
@@ -1308,7 +1323,9 @@ class Stream extends ResultsProvider implements Aggregable
     }
 
     /**
-     * @return array<string, AggregateSpec>
+     * The hidden aggregates, and the ones among them the SELECT already computes.
+     *
+     * @return array{array<string, AggregateSpec>, array<string, string>}
      */
     private function collectHiddenAggregates(): array
     {
@@ -1333,7 +1350,29 @@ class Stream extends ResultsProvider implements Aggregable
                 $hidden[\FQL\Sql\Runtime\AggregateCall::key($call)] ??= \FQL\Sql\Runtime\AggregateCall::spec($call);
             }
         }
-        return $hidden;
+        if ($hidden === []) {
+            return [[], []];
+        }
+
+        // SELECT aggregates by what they compute; the first field wins.
+        $selected = [];
+        foreach ($this->selectedFields as $finalField => $fieldData) {
+            $aggregate = $fieldData['aggregate'] ?? null;
+            $signature = $aggregate !== null ? \FQL\Sql\Runtime\AggregateCall::signature($aggregate) : null;
+            if ($signature !== null) {
+                $selected[$signature] ??= (string) $finalField;
+            }
+        }
+
+        $aliases = [];
+        foreach ($hidden as $key => $spec) {
+            $field = $selected[\FQL\Sql\Runtime\AggregateCall::signature($spec)] ?? null;
+            if ($field !== null) {
+                $aliases[$key] = $field;
+                unset($hidden[$key]);
+            }
+        }
+        return [$hidden, $aliases];
     }
 
     /**
