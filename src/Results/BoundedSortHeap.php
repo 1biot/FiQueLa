@@ -8,23 +8,35 @@ use FQL\Enum;
  * Fixed-capacity max-heap used for Top-N sorting (`ORDER BY ... LIMIT`).
  *
  * Rows are ordered by their pre-evaluated ORDER BY sort keys. The row that
- * would sort *last* sits at the root, so once the heap is full every further
- * row evicts the current worst one in O(log n) — capping memory at the
- * configured capacity regardless of how many rows are offered. Ties are broken
- * by insertion order, so the drained result is identical to the stable
+ * would sort *last* sits at the root, so once the heap is full a better row
+ * evicts the current worst one in O(log n), and a row that would sort after
+ * the root is rejected in O(1) without entering the heap — capping memory at
+ * the configured capacity regardless of how many rows are offered. Ties are
+ * broken by insertion order, so the drained result is identical to the stable
  * {@see usort()} path used for unbounded sorts.
  *
+ * Every entry is a small packed list — the sort key (the bare value for a
+ * single ORDER BY key, a list for more), the insertion sequence and the row.
+ * A heap that may hold more than {@see self::SERIALIZE_ABOVE} rows keeps each
+ * row serialized to a string: keys stay native, so comparisons never
+ * unserialize; a row is serialized only when it enters the heap and
+ * unserialized only when it is drained. A smaller heap keeps the arrays, its
+ * memory is negligible and serializing would only slow down an input that
+ * keeps replacing rows.
+ *
  * @phpstan-import-type StreamProviderArrayIteratorValue from Stream
- * @phpstan-type HeapEntry array{
- *     keys: array<int, mixed>,
- *     seq: int,
- *     item: array<int|string, array<int|string, mixed>|scalar|null>
- * }
+ * @phpstan-type HeapEntry array{0: mixed, 1: int, 2: string|StreamProviderArrayIteratorValue}
  * @extends \SplHeap<HeapEntry>
  */
 final class BoundedSortHeap extends \SplHeap
 {
+    private const SERIALIZE_ABOVE = 1000;
+
     private int $seq = 0;
+
+    private readonly bool $singleKey;
+
+    private readonly bool $serialize;
 
     /**
      * @param array<int, Enum\Sort> $directions Sort direction per ORDER BY key.
@@ -34,6 +46,8 @@ final class BoundedSortHeap extends \SplHeap
         private readonly array $directions,
         private readonly int $capacity,
     ) {
+        $this->singleKey = count($directions) === 1;
+        $this->serialize = $capacity > self::SERIALIZE_ABOVE;
     }
 
     /**
@@ -44,51 +58,80 @@ final class BoundedSortHeap extends \SplHeap
      */
     public function offer(array $keys, array $item): void
     {
-        $this->insert(['keys' => $keys, 'seq' => $this->seq++, 'item' => $item]);
-        if (count($this) > $this->capacity) {
+        $entry = [$this->singleKey ? $keys[0] : $keys, $this->seq++];
+        if (count($this) >= $this->capacity) {
+            // Full: a row that sorts after the current worst one (a tie
+            // included, the later row loses) would be evicted right away.
+            if ($this->capacity <= 0 || $this->compare($entry, $this->top()) > 0) {
+                return;
+            }
             $this->extract();
+        }
+
+        $entry[] = $this->serialize ? serialize($item) : $item;
+        $this->insert($entry);
+    }
+
+    /**
+     * Yields the retained rows in ascending ORDER BY order, unserializing one
+     * row at a time. This consumes the heap.
+     *
+     * @return \Generator<int, StreamProviderArrayIteratorValue>
+     */
+    public function drain(): \Generator
+    {
+        // Draining an SplHeap yields greatest-first (the row that sorts last).
+        $entries = [];
+        while (!$this->isEmpty()) {
+            $entries[] = $this->extract();
+        }
+
+        for ($i = count($entries) - 1; $i >= 0; $i--) {
+            $row = $entries[$i][2];
+            unset($entries[$i]);
+            if (is_string($row)) {
+                /** @var StreamProviderArrayIteratorValue $row */
+                $row = unserialize($row, ['allowed_classes' => false]);
+            }
+            yield $row;
         }
     }
 
     /**
-     * Returns the retained rows in ascending ORDER BY order.
-     *
-     * Draining an {@see \SplHeap} yields greatest-first (the row that sorts
-     * last), so the buffer is reversed to recover the final order. This
-     * consumes the heap.
+     * Returns the retained rows in ascending ORDER BY order. This consumes the heap.
      *
      * @return list<StreamProviderArrayIteratorValue>
      */
     public function sorted(): array
     {
-        $ordered = [];
-        foreach ($this as $entry) {
-            $ordered[] = $entry['item'];
-        }
-
-        return array_reverse($ordered);
+        return iterator_to_array($this->drain(), false);
     }
 
     /**
-     * @param HeapEntry $value1
-     * @param HeapEntry $value2
+     * @param array{0: mixed, 1: int} $value1
+     * @param array{0: mixed, 1: int} $value2
      */
     protected function compare(mixed $value1, mixed $value2): int
     {
-        foreach ($this->directions as $i => $direction) {
-            $cmp = $direction === Enum\Sort::ASC
-                ? ($value1['keys'][$i] <=> $value2['keys'][$i])
-                : ($value2['keys'][$i] <=> $value1['keys'][$i]);
-            if ($cmp !== 0) {
-                // Positive => $value1 sorts after $value2, so it carries the
-                // higher extraction priority and is the first to be evicted
-                // once the heap is over capacity.
-                return $cmp;
+        if ($this->singleKey) {
+            $cmp = $this->directions[0] === Enum\Sort::ASC
+                ? ($value1[0] <=> $value2[0])
+                : ($value2[0] <=> $value1[0]);
+        } else {
+            $cmp = 0;
+            foreach ($this->directions as $i => $direction) {
+                $cmp = $direction === Enum\Sort::ASC
+                    ? ($value1[0][$i] <=> $value2[0][$i])
+                    : ($value2[0][$i] <=> $value1[0][$i]);
+                if ($cmp !== 0) {
+                    break;
+                }
             }
         }
 
-        // Stable tie-break: a later row sorts "after" an earlier one, so it is
-        // evicted first and the earlier row is retained.
-        return $value1['seq'] <=> $value2['seq'];
+        // Positive => $value1 sorts after $value2, so it carries the higher
+        // extraction priority and is the first to be evicted. Stable tie-break:
+        // a later row sorts "after" an earlier one.
+        return $cmp !== 0 ? $cmp : $value1[1] <=> $value2[1];
     }
 }

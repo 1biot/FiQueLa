@@ -380,7 +380,8 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
 
 ## Known Limitations
 
-- `JOIN` and `ORDER BY` load data into memory — plan accordingly for very large datasets
+- `JOIN` keeps the joined (right) source in memory as PHP arrays
+- Sorted and joined results keep their rows serialized in a temporary stream: 8 MB in memory, then a file in the system temp directory for as long as the result object lives — plan temp disk space for very large results (on tmpfs it is memory again)
 - `INTO` throws `FileAlreadyExistsException` if the target file already exists
 
 ---

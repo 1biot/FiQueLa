@@ -1,5 +1,43 @@
 # Changelog
 
+## [3.9.0]
+
+> Sorted and joined results take a fraction of the memory: their rows wait serialized in a
+> temporary stream instead of PHP arrays, and ORDER BY … LIMIT drops the rows that cannot
+> make it before they enter the heap. Two JOIN bugs fixed.
+
+### Changed
+
+- **Collected results keep their rows serialized.** `Query::execute()` still collects a
+  sorted or joined result into `Results\InMemory`, but the rows now wait serialized in a
+  temporary stream (`php://temp`: 8 MB in memory, then a file in the system temp directory)
+  and are restored one at a time on every iteration. Peak memory over 100 000 rows:
+  JSON 280 → 13 MB, CSV with two sort keys 136 → 22 MB, a JOIN 86 → 26 MB; 30 000 XML
+  rows 382 → 9 MB. It costs about 4–8 ms per MB of serialized rows (the 100 000-row queries
+  measured got 20–360 ms slower). `count()` does not read the rows; every further pass
+  restores them again (50–90 ms per 100 000 rows). New internal `Results\InMemory::fromRows()`.
+  The iterator of such a result is a generator, not an `ArrayIterator`; a serialized
+  `InMemory` carries its rows, not the stream.
+- **ORDER BY without LIMIT buffers the rows serialized**, in a temporary stream with the same
+  limits; only the sort keys (per ORDER BY column), byte offsets and the permutation stay in
+  memory. Read with `execute(Results\Stream::class)` or as the right side of a JOIN, the sort
+  holds the keys plus at most 8 MB.
+- **ORDER BY … LIMIT drops rows before the heap.** A row is compared with the worst row kept
+  and dropped unless it beats it; heap entries are packed `[key, sequence, row]`, and above
+  1 000 kept rows the rows are kept serialized. 300 000 rows: LIMIT 10 874 → 692 ms,
+  LIMIT 10 000 17 → 7 MB and 1.6 → 0.8 s, LIMIT 100 OFFSET 100 000 166 → 66 MB and
+  2.3 → 1.4 s. Ties still keep the earlier row. When `<=>` does not order the keys of one
+  column consistently (NULL, 0, negative numbers, strings and arrays mixed), which rows make
+  the LIMIT can change, as it already differed from a full sort.
+
+### Fixed
+
+- **Several JOINs in one query** shared one hashmap, so each join matched against the right
+  rows of all of them: `INNER JOIN b … INNER JOIN c …` returned rows with NULL columns of `b`
+  and duplicates. Every join builds its own hashmap now.
+- **A `Results\Stream` with a JOIN read twice** returned every joined row twice on the second
+  pass, because the hashmap of the right side was never emptied.
+
 ## [3.8.0]
 
 > Expressions as in SQL: parentheses, a unary minus, and aggregates inside expressions, in

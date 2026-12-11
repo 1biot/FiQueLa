@@ -168,6 +168,61 @@ class BoundedSortHeapTest extends TestCase
         return $scenarios;
     }
 
+    public function testDrainYieldsTheRowsInOrderAndEmptiesTheHeap(): void
+    {
+        $heap = new BoundedSortHeap([Sort::ASC], 3);
+        foreach ([[5, 1], [1, 2], [3, 3], [2, 4], [4, 5]] as [$score, $id]) {
+            $heap->offer([$score], ['id' => $id]);
+        }
+
+        $this->assertSame([['id' => 2], ['id' => 4], ['id' => 3]], iterator_to_array($heap->drain(), false));
+        $this->assertCount(0, $heap);
+    }
+
+    public function testTiesKeepTheRowsThatCameFirst(): void
+    {
+        // A candidate equal to the worst kept row is rejected, so the earlier rows stay.
+        $heap = new BoundedSortHeap([Sort::DESC], 2);
+        foreach ([[7, 'a'], [7, 'b'], [7, 'c'], [9, 'd'], [7, 'e']] as [$score, $id]) {
+            $heap->offer([$score], ['id' => $id]);
+        }
+
+        $this->assertSame([['id' => 'd'], ['id' => 'a']], $heap->sorted());
+    }
+
+    /**
+     * Above 1000 kept rows the heap holds them serialized; what comes out must be
+     * exactly what went in.
+     */
+    public function testLargeCapacityRestoresRowsExactly(): void
+    {
+        mt_srand(42);
+        $rows = [];
+        for ($i = 0; $i < 4000; $i++) {
+            $item = [
+                'id' => $i,
+                'float' => $i % 3 === 0 ? 0.1 + 0.2 : $i / 7,
+                'null' => null,
+                'bool' => $i % 2 === 0,
+                '7' => 'int-like key',
+                'nested' => ['tags' => ['x', 'y'], 'deep' => ['n' => $i]],
+                'text' => str_repeat('ř', $i % 5),
+            ];
+            $rows[] = ['keys' => [mt_rand(0, 300), mt_rand(0, 3)], 'item' => $item];
+        }
+
+        $directions = [Sort::DESC, Sort::ASC];
+        $heap = new BoundedSortHeap($directions, 1500);
+        foreach ($rows as $row) {
+            $heap->offer($row['keys'], $row['item']);
+        }
+
+        $this->assertSame(
+            $this->referenceTopN($rows, $directions, 1500),
+            iterator_to_array($heap->drain(), false)
+        );
+    }
+
     /**
      * Stable reference: full sort by the same key/direction rules, then take the
      * first $capacity rows.
