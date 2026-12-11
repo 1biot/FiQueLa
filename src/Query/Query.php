@@ -228,9 +228,9 @@ class Query implements Interface\Query
         );
 
         return $resolvedResultClass === Results\InMemory::class
-            // Re-index: UNION branches each number their rows from 0, so keeping
-            // the generator keys would let a later branch overwrite earlier rows.
-            ? new Results\InMemory(iterator_to_array($streamResult->getIterator(), false))
+            // fromRows() drops the generator keys: UNION branches each number their
+            // rows from 0, so keeping them would let a later branch overwrite earlier rows.
+            ? Results\InMemory::fromRows($streamResult->getIterator())
             : $streamResult;
     }
 

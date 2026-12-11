@@ -7,8 +7,8 @@
 ![Packagist Dependency Version](https://img.shields.io/packagist/dependency-v/1biot/fiquela/php)
 ![Packagist License](https://img.shields.io/packagist/l/1biot/fiquela)
 
-![Coverage](https://img.shields.io/badge/coverage-91.86%25-lightgreen)
-![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2369-lightgreen)
+![Coverage](https://img.shields.io/badge/coverage-91.91%25-lightgreen)
+![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2421-lightgreen)
 ![PHPStan](https://img.shields.io/badge/phpstan-level_8-lightgreen)
 
 **FiQueLa** brings SQL querying to structured files. Filter, join, group, aggregate, and export data from XML, CSV, JSON, NDJSON, YAML, NEON, XLSX, ODS, Parquet, and HTTP access logs — using familiar SQL syntax or a fluent PHP API.
@@ -380,7 +380,8 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
 
 ## Known Limitations
 
-- `JOIN` and `ORDER BY` load data into memory — plan accordingly for very large datasets
+- `JOIN` keeps the joined (right) source in memory as PHP arrays
+- Sorted and joined results keep their rows serialized in a temporary stream: 8 MB in memory, then a file in the system temp directory for as long as the result object lives — plan temp disk space for very large results (on tmpfs it is memory again)
 - `INTO` throws `FileAlreadyExistsException` if the target file already exists
 
 ---

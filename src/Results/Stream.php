@@ -35,6 +35,15 @@ class Stream extends ResultsProvider implements Aggregable
     use Traits\Helpers\EnhancedNestedArrayAccessor;
     use Traits\Helpers\StringOperations;
 
+    /**
+     * Bytes of serialized rows an unbounded ORDER BY keeps in memory before its
+     * temporary stream moves to a file in the system temp directory.
+     */
+    private const SORT_BUFFER_MEMORY = 8 * 1024 * 1024;
+
+    /** Serialized rows are written to the temporary stream in chunks of this size. */
+    private const SORT_WRITE_CHUNK = 65536;
+
     /** @var array<string, float|null> */
     private array $avgCache = [];
 
@@ -48,6 +57,7 @@ class Stream extends ResultsProvider implements Aggregable
     private array $maxCache = [];
 
     private ?int $innerCounter = null;
+
 
     /**
      * @implements \FQL\Interface\Stream<Xml|Json|JsonStream|Yaml|Neon|Csv>
@@ -539,26 +549,30 @@ class Stream extends ResultsProvider implements Aggregable
             ? substr($leftKey, strlen($alias) + 1)
             : $leftKey;
 
-        // Build a hashmap for the right table
+        // Build a hashmap for the right table. Every join, and every pass over
+        // the stream, gets a hashmap of its own: a shared one would mix the
+        // right tables of several joins and grow with each pass.
+        $hashMap = clone $this->joinHashMap;
+        $hashMap->clear();
         foreach ($rightData as $row) {
             $key = $this->accessNestedValue($row, $rawRightKey, false);
             if (is_int($key) || is_string($key)) {
-                $this->joinHashMap->set($key, $row);
+                $hashMap->set($key, $row);
             }
         }
 
         unset($rightData);
 
         // Get the structure of the right table from the hashmap
-        $rightStructure = $this->joinHashMap->getStructure();
+        $rightStructure = $hashMap->getStructure();
         $usedRightKeys = [];
 
         foreach ($leftData as $leftRow) {
             $leftKeyValue = $this->accessNestedValue($leftRow, $leftKey, false)
                 ?? $this->accessNestedValue($leftRow, $rawLeftKey, false);
-            if ((is_int($leftKeyValue) || is_string($leftKeyValue)) && $this->joinHashMap->has($leftKeyValue)) {
+            if ((is_int($leftKeyValue) || is_string($leftKeyValue)) && $hashMap->has($leftKeyValue)) {
                 // Handle matches (n * n)
-                foreach ($this->joinHashMap->get($leftKeyValue) as $rightRow) {
+                foreach ($hashMap->get($leftKeyValue) as $rightRow) {
                     /** @var StreamProviderArrayIteratorValue $joinedRow */
                     $joinedRow = $alias
                         ? array_merge($leftRow, [$alias => $rightRow])
@@ -584,7 +598,7 @@ class Stream extends ResultsProvider implements Aggregable
 
         // Emit unmatched right rows (FULL JOIN only)
         if ($type === Enum\Join::FULL) {
-            foreach ($this->joinHashMap->getAll() as $key => $rightRows) {
+            foreach ($hashMap->getAll() as $key => $rightRows) {
                 if (!isset($usedRightKeys[$key])) {
                     foreach ($rightRows as $rightRow) {
                         $nullRow = array_fill_keys(array_keys($leftRow ?? []), null);
@@ -668,8 +682,10 @@ class Stream extends ResultsProvider implements Aggregable
             return yield from $this->applyUnions($this->applySorting($stream, $sortIdx));
         }
 
+        // OFFSET is applied in applyLimit() only. The sort knows that the first
+        // OFFSET rows will be dropped and passes them on without restoring them.
         return yield from $this->applyUnions(
-            $this->applyLimit($this->applySorting($stream, $sortIdx), $limitIdx)
+            $this->applyLimit($this->applySorting($stream, $sortIdx, $this->offset ?? 0), $limitIdx)
         );
     }
 
@@ -1431,10 +1447,14 @@ class Stream extends ResultsProvider implements Aggregable
     /**
      * @param \Traversable<StreamProviderArrayIteratorValue> $iterator
      * @param int|null $sortIdx Pre-allocated collector index for sort phase.
+     * @param int $skip Number of leading rows the consumer drops (OFFSET, dropped by
+     *        {@see applyLimit()}). They are yielded as empty arrays and never restored,
+     *        so OFFSET is still applied in one place and EXPLAIN ANALYZE counts the
+     *        same rows.
      * @return \Traversable<StreamProviderArrayIteratorValue>
      * @throws Exception\SortException
      */
-    private function applySorting(\Traversable $iterator, ?int $sortIdx = null): \Traversable
+    private function applySorting(\Traversable $iterator, ?int $sortIdx = null, int $skip = 0): \Traversable
     {
         if ($this->orderings === []) {
             return $iterator;
@@ -1452,9 +1472,9 @@ class Stream extends ResultsProvider implements Aggregable
         // memory at O(offset + limit) instead of O(N). OFFSET-only queries have
         // no upper bound and fall back to the full in-memory sort.
         if ($this->limit !== null) {
-            yield from $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx);
+            yield from $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx, $skip);
         } else {
-            yield from $this->applyFullSort($iterator, $sortIdx);
+            yield from $this->applyFullSort($iterator, $sortIdx, $skip);
         }
 
         if ($c !== null && $sortIdx !== null) {
@@ -1463,80 +1483,156 @@ class Stream extends ResultsProvider implements Aggregable
     }
 
     /**
-     * Unbounded sort: materialises the whole stream and sorts it with a stable
+     * Unbounded sort: buffers the whole stream and sorts it with a stable
      * {@see usort()}. Used when no upper bound is known (plain ORDER BY, or
      * ORDER BY with OFFSET only).
      *
      * Decorate-sort-undecorate (a.k.a. Schwartzian transform): the ORDER BY keys
      * arrive with every row as the generator key, computed once per row in the
      * projection ({@see computeSortKeys()}), and the comparator only compares
-     * those pre-computed scalars — O(N) key evaluations rather than O(N log N).
-     * usort is stable on PHP 8+, so a full tie keeps insertion order.
+     * those pre-computed values held in memory — O(N) key evaluations rather
+     * than O(N log N). usort is stable on PHP 8+, so a full tie keeps insertion
+     * order. Keys of a multi-column ORDER BY are kept per column, not as one
+     * small array per row.
      *
-     * To keep the memory overhead small the rows and their keys live in two
-     * parallel arrays and only a permutation of indices is sorted — the bulky
-     * row payloads are never copied. For a single ORDER BY key the keys are a
-     * flat scalar list (no per-row array at all). The path is already O(N) in
-     * memory by definition, so this only adds the key list plus the index
-     * permutation.
+     * The rows wait for the sort serialized in one temporary stream (in memory
+     * up to {@see self::SORT_BUFFER_MEMORY}, on disk past it) and are read back
+     * one at a time in sorted order, so the sort itself holds the keys, the byte
+     * offsets and the permutation — not the rows. The first $skip rows in sorted
+     * order are yielded as empty arrays without being read back.
      *
      * @param \Traversable<array<int, mixed>, StreamProviderArrayIteratorValue> $iterator rows keyed by
      *        their sort keys
+     * @param int $skip see {@see applySorting()}
      * @return \Generator<StreamProviderArrayIteratorValue>
+     * @throws Exception\SortException
      */
-    private function applyFullSort(\Traversable $iterator, ?int $sortIdx = null): \Generator
+    private function applyFullSort(\Traversable $iterator, ?int $sortIdx = null, int $skip = 0): \Generator
     {
         $c = $this->collector;
         $directions = $this->sortDirections();
         $singleKey = count($directions) === 1;
 
-        // Rows and their pre-computed keys go into parallel arrays; for a single
-        // key we store the bare scalar instead of a one-element array, which
-        // removes the per-row PHP array that otherwise dominates the memory overhead.
-        $data = [];
-        $keys = [];
-        foreach ($iterator as $rowKeys => $item) {
-            if ($c !== null && $sortIdx !== null) {
-                $c->incrementIn($sortIdx);
-            }
-            $data[] = $item;
-            $keys[] = $singleKey ? $rowKeys[0] : $rowKeys;
+        $buffer = fopen('php://temp/maxmemory:' . self::SORT_BUFFER_MEMORY, 'w+b');
+        if ($buffer === false) {
+            throw new Exception\SortException('unable to open a temporary stream for the rows');
         }
 
-        // Sort a permutation of indices rather than the rows themselves. usort
-        // is stable on PHP 8+ and the indices start in insertion order, so a
-        // full tie keeps insertion order — identical ordering to the old path.
-        $indices = array_keys($data);
-        if ($singleKey) {
+        try {
+            $keys = $singleKey ? [] : array_fill(0, count($directions), []);
+            // Byte offset of every row in the buffer, plus the end of the last
+            // one: row $i spans $offsets[$i] .. $offsets[$i + 1].
+            $offsets = [];
+            $position = 0;
+            $pending = '';
+            foreach ($iterator as $rowKeys => $item) {
+                if ($c !== null && $sortIdx !== null) {
+                    $c->incrementIn($sortIdx);
+                }
+
+                $payload = serialize($item);
+                $offsets[] = $position;
+                $position += strlen($payload);
+                // Writes are batched: once the buffer lives on disk, a write per
+                // row would cost a system call per row.
+                $pending .= $payload;
+                if (strlen($pending) >= self::SORT_WRITE_CHUNK) {
+                    self::writeSortBuffer($buffer, $pending);
+                    $pending = '';
+                }
+
+                if ($singleKey) {
+                    $keys[] = $rowKeys[0];
+                } else {
+                    foreach ($rowKeys as $i => $key) {
+                        $keys[$i][] = $key;
+                    }
+                }
+            }
+            self::writeSortBuffer($buffer, $pending);
+            unset($pending, $payload, $item);
+            $offsets[] = $position;
+
+            $indices = self::sortIndices($keys, $directions, count($offsets) - 1);
+            unset($keys);
+
+            foreach ($indices as $position => $i) {
+                if ($position < $skip) {
+                    if ($c !== null && $sortIdx !== null) {
+                        $c->incrementOut($sortIdx);
+                    }
+                    yield [];
+                    continue;
+                }
+
+                $offset = $offsets[$i];
+                $length = $offsets[$i + 1] - $offset;
+                $payload = stream_get_contents($buffer, $length, $offset);
+                if ($payload === false || strlen($payload) !== $length) {
+                    throw new Exception\SortException('unable to read a buffered row back');
+                }
+
+                $row = unserialize($payload, ['allowed_classes' => false]);
+                if (!is_array($row)) {
+                    throw new Exception\SortException('unable to restore a buffered row');
+                }
+
+                if ($c !== null && $sortIdx !== null) {
+                    $c->incrementOut($sortIdx);
+                }
+                yield $row;
+            }
+        } finally {
+            // Also runs when the consumer stops early and the generator is destroyed.
+            fclose($buffer);
+        }
+    }
+
+    /**
+     * @param resource $buffer
+     * @throws Exception\SortException
+     */
+    private static function writeSortBuffer($buffer, string $data): void
+    {
+        if ($data !== '' && fwrite($buffer, $data) !== strlen($data)) {
+            throw new Exception\SortException('unable to write rows to the temporary stream');
+        }
+    }
+
+    /**
+     * Returns the row indices 0..$count-1 in stable ORDER BY order.
+     *
+     * @param array<int, mixed> $keys one key per row, or (several keys) one list of keys per ORDER BY column
+     * @param array<int, Enum\Sort> $directions
+     * @return array<int, int>
+     */
+    private static function sortIndices(array $keys, array $directions, int $count): array
+    {
+        $indices = $count > 0 ? range(0, $count - 1) : [];
+        if (count($directions) === 1) {
             $direction = $directions[0];
             usort($indices, static fn (int $a, int $b): int => $direction === Enum\Sort::ASC
                 ? ($keys[$a] <=> $keys[$b])
                 : ($keys[$b] <=> $keys[$a]));
-        } else {
-            usort($indices, static function (int $a, int $b) use ($keys, $directions): int {
-                /** @var array<int, mixed> $keysA */
-                $keysA = $keys[$a];
-                /** @var array<int, mixed> $keysB */
-                $keysB = $keys[$b];
-                foreach ($directions as $i => $direction) {
-                    $cmp = $direction === Enum\Sort::ASC
-                        ? ($keysA[$i] <=> $keysB[$i])
-                        : ($keysB[$i] <=> $keysA[$i]);
-                    if ($cmp !== 0) {
-                        return $cmp;
-                    }
+
+            return $indices;
+        }
+
+        usort($indices, static function (int $a, int $b) use ($keys, $directions): int {
+            foreach ($directions as $i => $direction) {
+                $column = $keys[$i];
+                $cmp = $direction === Enum\Sort::ASC
+                    ? ($column[$a] <=> $column[$b])
+                    : ($column[$b] <=> $column[$a]);
+                if ($cmp !== 0) {
+                    return $cmp;
                 }
-
-                return 0;
-            });
-        }
-
-        foreach ($indices as $i) {
-            if ($c !== null && $sortIdx !== null) {
-                $c->incrementOut($sortIdx);
             }
-            yield $data[$i];
-        }
+
+            return 0;
+        });
+
+        return $indices;
     }
 
     /**
@@ -1545,13 +1641,20 @@ class Stream extends ResultsProvider implements Aggregable
      * Feeds the stream into a {@see BoundedSortHeap}, which retains at most
      * `$capacity` rows, capping memory at O($capacity) instead of O(N). The
      * sort keys arrive with every row as the generator key ({@see computeSortKeys()}).
+     * The first $skip rows in sorted order are yielded as empty arrays: they are
+     * never extracted from the heap or unserialized.
      *
      * @param \Traversable<array<int, mixed>, StreamProviderArrayIteratorValue> $iterator rows keyed by
      *        their sort keys
+     * @param int $skip see {@see applySorting()}
      * @return \Generator<StreamProviderArrayIteratorValue>
      */
-    private function applyBoundedSort(\Traversable $iterator, int $capacity, ?int $sortIdx = null): \Generator
-    {
+    private function applyBoundedSort(
+        \Traversable $iterator,
+        int $capacity,
+        ?int $sortIdx = null,
+        int $skip = 0
+    ): \Generator {
         $c = $this->collector;
 
         $heap = new BoundedSortHeap($this->sortDirections(), $capacity);
@@ -1562,8 +1665,20 @@ class Stream extends ResultsProvider implements Aggregable
 
             $heap->offer($rowKeys, $item);
         }
+        unset($item);
 
-        foreach ($heap->sorted() as $item) {
+        $skipped = max(0, min($skip, count($heap)));
+        $rows = $heap->drain($skip);
+        unset($heap);
+
+        for ($n = 0; $n < $skipped; $n++) {
+            if ($c !== null && $sortIdx !== null) {
+                $c->incrementOut($sortIdx);
+            }
+            yield [];
+        }
+
+        foreach ($rows as $item) {
             if ($c !== null && $sortIdx !== null) {
                 $c->incrementOut($sortIdx);
             }
