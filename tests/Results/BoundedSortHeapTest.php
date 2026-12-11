@@ -224,6 +224,77 @@ class BoundedSortHeapTest extends TestCase
     }
 
     /**
+     * drain($skip) yields what a full drain yields after its first $skip rows.
+     * Only the yielded rows are extracted: the skipped ones stay in the heap.
+     * Up to 1000 kept rows stay arrays, above that they are serialized; 2000 is
+     * more than the 1500 rows offered.
+     */
+    public function testDrainWithSkipYieldsTheRowsAfterTheSkippedOnes(): void
+    {
+        foreach ([[Sort::ASC], [Sort::DESC], [Sort::DESC, Sort::ASC]] as $d => $directions) {
+            foreach ([10, 1000, 1001, 2000] as $capacity) {
+                mt_srand($capacity * 31 + $d);
+                $rows = [];
+                for ($id = 0; $id < 1500; $id++) {
+                    $keys = [];
+                    foreach ($directions as $_) {
+                        $keys[] = mt_rand(0, 50); // lots of ties
+                    }
+                    $rows[] = ['keys' => $keys, 'item' => ['id' => $id, 'nested' => ['n' => $id / 4]]];
+                }
+                $sorted = $this->referenceTopN($rows, $directions, $capacity);
+                $kept = count($sorted);
+                $filled = new BoundedSortHeap($directions, $capacity);
+                foreach ($rows as $row) {
+                    $filled->offer($row['keys'], $row['item']);
+                }
+
+                foreach ([0, 1, intdiv($kept, 2), $kept - 1, $kept, $kept + 7] as $skip) {
+                    $label = sprintf('dirs#%d cap=%d skip=%d', $d, $capacity, $skip);
+                    $heap = clone $filled;
+
+                    $this->assertSame(
+                        array_slice($sorted, max(0, $skip)),
+                        iterator_to_array($heap->drain($skip), false),
+                        $label
+                    );
+                    $this->assertCount(min($skip, $kept), $heap, $label);
+                }
+            }
+        }
+    }
+
+    public function testDrainedRowsOutliveTheHeap(): void
+    {
+        $heap = new BoundedSortHeap([Sort::ASC], 1500);
+        for ($id = 0; $id < 2000; $id++) {
+            $heap->offer([($id * 7) % 2000], ['id' => $id]);
+        }
+
+        $rows = $heap->drain(1490);
+        $reference = \WeakReference::create($heap);
+        unset($heap);
+
+        // The generator does not hold the heap, so the skipped rows are freed already.
+        $this->assertNull($reference->get());
+        $this->assertSame(
+            [1490, 1491, 1492, 1493, 1494, 1495, 1496, 1497, 1498, 1499],
+            array_map(static fn (array $row): int => ($row['id'] * 7) % 2000, iterator_to_array($rows, false))
+        );
+    }
+
+    public function testNegativeSkipSkipsNothing(): void
+    {
+        $heap = new BoundedSortHeap([Sort::DESC], 3);
+        foreach ([4, 9, 1, 7] as $score) {
+            $heap->offer([$score], ['score' => $score]);
+        }
+
+        $this->assertSame([['score' => 9], ['score' => 7], ['score' => 4]], iterator_to_array($heap->drain(-2), false));
+        $this->assertCount(0, $heap);
+    }
+
+    /**
      * Stable reference: full sort by the same key/direction rules, then take the
      * first $capacity rows.
      *

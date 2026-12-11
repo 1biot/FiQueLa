@@ -682,8 +682,10 @@ class Stream extends ResultsProvider implements Aggregable
             return yield from $this->applyUnions($this->applySorting($stream, $sortIdx));
         }
 
+        // OFFSET is applied in applyLimit() only. The sort knows that the first
+        // OFFSET rows will be dropped and passes them on without restoring them.
         return yield from $this->applyUnions(
-            $this->applyLimit($this->applySorting($stream, $sortIdx), $limitIdx)
+            $this->applyLimit($this->applySorting($stream, $sortIdx, $this->offset ?? 0), $limitIdx)
         );
     }
 
@@ -1445,10 +1447,14 @@ class Stream extends ResultsProvider implements Aggregable
     /**
      * @param \Traversable<StreamProviderArrayIteratorValue> $iterator
      * @param int|null $sortIdx Pre-allocated collector index for sort phase.
+     * @param int $skip Number of leading rows the consumer drops (OFFSET, dropped by
+     *        {@see applyLimit()}). They are yielded as empty arrays and never restored,
+     *        so OFFSET is still applied in one place and EXPLAIN ANALYZE counts the
+     *        same rows.
      * @return \Traversable<StreamProviderArrayIteratorValue>
      * @throws Exception\SortException
      */
-    private function applySorting(\Traversable $iterator, ?int $sortIdx = null): \Traversable
+    private function applySorting(\Traversable $iterator, ?int $sortIdx = null, int $skip = 0): \Traversable
     {
         if ($this->orderings === []) {
             return $iterator;
@@ -1466,9 +1472,9 @@ class Stream extends ResultsProvider implements Aggregable
         // memory at O(offset + limit) instead of O(N). OFFSET-only queries have
         // no upper bound and fall back to the full in-memory sort.
         if ($this->limit !== null) {
-            yield from $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx);
+            yield from $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx, $skip);
         } else {
-            yield from $this->applyFullSort($iterator, $sortIdx);
+            yield from $this->applyFullSort($iterator, $sortIdx, $skip);
         }
 
         if ($c !== null && $sortIdx !== null) {
@@ -1492,14 +1498,16 @@ class Stream extends ResultsProvider implements Aggregable
      * The rows wait for the sort serialized in one temporary stream (in memory
      * up to {@see self::SORT_BUFFER_MEMORY}, on disk past it) and are read back
      * one at a time in sorted order, so the sort itself holds the keys, the byte
-     * offsets and the permutation — not the rows.
+     * offsets and the permutation — not the rows. The first $skip rows in sorted
+     * order are yielded as empty arrays without being read back.
      *
      * @param \Traversable<array<int, mixed>, StreamProviderArrayIteratorValue> $iterator rows keyed by
      *        their sort keys
+     * @param int $skip see {@see applySorting()}
      * @return \Generator<StreamProviderArrayIteratorValue>
      * @throws Exception\SortException
      */
-    private function applyFullSort(\Traversable $iterator, ?int $sortIdx = null): \Generator
+    private function applyFullSort(\Traversable $iterator, ?int $sortIdx = null, int $skip = 0): \Generator
     {
         $c = $this->collector;
         $directions = $this->sortDirections();
@@ -1548,7 +1556,15 @@ class Stream extends ResultsProvider implements Aggregable
             $indices = self::sortIndices($keys, $directions, count($offsets) - 1);
             unset($keys);
 
-            foreach ($indices as $i) {
+            foreach ($indices as $position => $i) {
+                if ($position < $skip) {
+                    if ($c !== null && $sortIdx !== null) {
+                        $c->incrementOut($sortIdx);
+                    }
+                    yield [];
+                    continue;
+                }
+
                 $offset = $offsets[$i];
                 $length = $offsets[$i + 1] - $offset;
                 $payload = stream_get_contents($buffer, $length, $offset);
@@ -1625,13 +1641,20 @@ class Stream extends ResultsProvider implements Aggregable
      * Feeds the stream into a {@see BoundedSortHeap}, which retains at most
      * `$capacity` rows, capping memory at O($capacity) instead of O(N). The
      * sort keys arrive with every row as the generator key ({@see computeSortKeys()}).
+     * The first $skip rows in sorted order are yielded as empty arrays: they are
+     * never extracted from the heap or unserialized.
      *
      * @param \Traversable<array<int, mixed>, StreamProviderArrayIteratorValue> $iterator rows keyed by
      *        their sort keys
+     * @param int $skip see {@see applySorting()}
      * @return \Generator<StreamProviderArrayIteratorValue>
      */
-    private function applyBoundedSort(\Traversable $iterator, int $capacity, ?int $sortIdx = null): \Generator
-    {
+    private function applyBoundedSort(
+        \Traversable $iterator,
+        int $capacity,
+        ?int $sortIdx = null,
+        int $skip = 0
+    ): \Generator {
         $c = $this->collector;
 
         $heap = new BoundedSortHeap($this->sortDirections(), $capacity);
@@ -1644,7 +1667,18 @@ class Stream extends ResultsProvider implements Aggregable
         }
         unset($item);
 
-        foreach ($heap->drain() as $item) {
+        $skipped = max(0, min($skip, count($heap)));
+        $rows = $heap->drain($skip);
+        unset($heap);
+
+        for ($n = 0; $n < $skipped; $n++) {
+            if ($c !== null && $sortIdx !== null) {
+                $c->incrementOut($sortIdx);
+            }
+            yield [];
+        }
+
+        foreach ($rows as $item) {
             if ($c !== null && $sortIdx !== null) {
                 $c->incrementOut($sortIdx);
             }

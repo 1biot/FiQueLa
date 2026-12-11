@@ -96,8 +96,16 @@ class InMemoryFromRowsTest extends TestCase
         $result = InMemory::fromRows($rows);
 
         $this->assertCount(13, $result);
-        $this->assertSame($rows, iterator_to_array($result, false));
-        $this->assertSame($rows, iterator_to_array($result, false));
+        // Row by row: PHPUnit 10 exports both sides of every assertion, also a
+        // passing one, and two 12 MB arrays would take most of the suite's memory.
+        for ($pass = 0; $pass < 2; $pass++) {
+            $seen = 0;
+            foreach ($result as $row) {
+                $this->assertTrue($row === $rows[$seen], sprintf('row %d, pass %d', $seen, $pass));
+                $seen++;
+            }
+            $this->assertSame(13, $seen);
+        }
     }
 
     public function testSerializedResultKeepsItsRows(): void

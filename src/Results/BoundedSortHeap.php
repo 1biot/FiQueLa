@@ -73,19 +73,39 @@ final class BoundedSortHeap extends \SplHeap
     }
 
     /**
-     * Yields the retained rows in ascending ORDER BY order, unserializing one
-     * row at a time. This consumes the heap.
+     * Removes the retained rows that come after the first $skip and yields
+     * them in ascending ORDER BY order, unserializing one row at a time.
+     *
+     * The heap gives the row that sorts last first, so the rows after the
+     * first $skip are the first `count - $skip` extracted: only they are
+     * extracted and unserialized. The $skip rows that sort first stay in the
+     * heap and are freed with it. Without $skip this consumes the heap.
+     *
+     * The rows are extracted when drain() is called, and the generator it
+     * returns does not hold the heap, so dropping the heap frees the skipped
+     * rows at once.
      *
      * @return \Generator<int, StreamProviderArrayIteratorValue>
      */
-    public function drain(): \Generator
+    public function drain(int $skip = 0): \Generator
     {
-        // Draining an SplHeap yields greatest-first (the row that sorts last).
         $entries = [];
-        while (!$this->isEmpty()) {
+        for ($n = count($this) - max(0, $skip); $n > 0; $n--) {
             $entries[] = $this->extract();
         }
 
+        return self::restore($entries);
+    }
+
+    /**
+     * Yields the rows of extracted entries (the row that sorts last first) in
+     * ascending ORDER BY order.
+     *
+     * @param list<HeapEntry> $entries
+     * @return \Generator<int, StreamProviderArrayIteratorValue>
+     */
+    private static function restore(array $entries): \Generator
+    {
         for ($i = count($entries) - 1; $i >= 0; $i--) {
             $row = $entries[$i][2];
             unset($entries[$i]);

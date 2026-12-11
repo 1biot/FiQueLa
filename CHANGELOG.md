@@ -4,7 +4,8 @@
 
 > Sorted and joined results take a fraction of the memory: their rows wait serialized in a
 > temporary stream instead of PHP arrays, and ORDER BY … LIMIT drops the rows that cannot
-> make it before they enter the heap. Two JOIN bugs fixed.
+> make it before they enter the heap. The rows OFFSET skips are never restored. Two JOIN
+> bugs fixed.
 
 ### Changed
 
@@ -25,10 +26,20 @@
 - **ORDER BY … LIMIT drops rows before the heap.** A row is compared with the worst row kept
   and dropped unless it beats it; heap entries are packed `[key, sequence, row]`, and above
   1 000 kept rows the rows are kept serialized. 300 000 rows: LIMIT 10 874 → 692 ms,
-  LIMIT 10 000 17 → 7 MB and 1.6 → 0.8 s, LIMIT 100 OFFSET 100 000 166 → 66 MB and
-  2.3 → 1.4 s. Ties still keep the earlier row. When `<=>` does not order the keys of one
-  column consistently (NULL, 0, negative numbers, strings and arrays mixed), which rows make
-  the LIMIT can change, as it already differed from a full sort.
+  LIMIT 10 000 17 → 7 MB and 1.6 → 0.8 s. Ties still keep the earlier row. When `<=>` does
+  not order the keys of one column consistently (NULL, 0, negative numbers, strings and
+  arrays mixed), which rows make the LIMIT can change, as it already differed from a full
+  sort.
+- **ORDER BY with OFFSET does not restore the rows OFFSET skips.** The heap gives the row
+  that sorts last first, so only the rows after OFFSET are extracted and unserialized
+  (`BoundedSortHeap::drain($skip)`); the skipped ones are freed with the heap. Without
+  LIMIT, the full sort does not read the skipped rows back from its temporary stream.
+  OFFSET is still applied in one place, so EXPLAIN ANALYZE shows the same row counts.
+  300 000 CSV rows, measured in one run: LIMIT 100 OFFSET 100 000 3.4 → 1.7 s and
+  166 → 64 MB, LIMIT 10 000 OFFSET 100 000 3.5 → 1.8 s and 182 → 71 MB, OFFSET 100 000
+  without LIMIT 2.1 → 2.4 s and 371 → 64 MB. Skipping the rows saves 0.3–1.0 s of that
+  for 100 000–200 000 skipped rows; the heap still holds OFFSET + LIMIT rows while it is
+  filled, so it does not lower the peak memory.
 
 ### Fixed
 
