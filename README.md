@@ -144,7 +144,10 @@ $results = $products
 
 The `ON` condition is written as in `WHERE`: the sides of `=` can come in either order
 (`ON c.id = p.category_id`), and any operator, `AND`/`OR`, parentheses and expressions work
-(`ON c.id = p.category_id AND c.active = true`). In the fluent API, `on()` also takes the whole
+(`ON c.id = p.category_id AND c.active = true`). A column without a prefix pairs with the other
+side of its comparison (`ON c.id = category_id`); compared with a literal it belongs to the
+tables before the join, as in `WHERE`. Keys compare as `=` and `==` do in `WHERE`, except that
+`NULL` and an empty string match nothing. In the fluent API, `on()` also takes the whole
 condition as one string, and several `on()` calls are joined by `AND`. `SELECT *` returns the
 columns of the `FROM` source followed by each joined row under its alias.
 
@@ -388,6 +391,7 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
 
 - `JOIN` keeps the joined (right) source in memory as PHP arrays
 - A `JOIN` whose `ON` has no equality between the two sides (`ON p.price > c.limit`) compares every pair of rows
+- A `JOIN` key compared by `=` that is `true`, a float beyond 2^53 or an array holding `NULL` or a boolean equals values of different kinds (`true = 2`), so its row is compared with every row of the other table
 - Sorted and joined results keep their rows serialized in a temporary stream: 8 MB in memory, then a file in the system temp directory for as long as the result object lives — plan temp disk space for very large results (on tmpfs it is memory again)
 - `INTO` throws `FileAlreadyExistsException` if the target file already exists
 

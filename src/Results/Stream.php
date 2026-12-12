@@ -50,6 +50,24 @@ class Stream extends ResultsProvider implements Aggregable
     /** Hashmap entry of the right rows whose key cannot match (NULL), kept for RIGHT and FULL JOIN. */
     private const JOIN_NO_KEY = "\0";
 
+    /**
+     * Hashmap entry of the right rows whose key values cannot be stored under one key
+     * (with `=`, `false` equals 0 and an empty array), as [number, row, values].
+     */
+    private const JOIN_LOOSE = "\1";
+
+    /**
+     * Prefix of the hashmap entries that list such rows again under each key they can
+     * match: a left row with that key compares them.
+     */
+    private const JOIN_LISTED = "\2";
+
+    /**
+     * Hashmap entry that lists again the right rows whose key values can match any key
+     * (with `=`, `true`): every left row compares them.
+     */
+    private const JOIN_ANY = "\3";
+
     /** @var array<string, float|null> */
     private array $avgCache = [];
 
@@ -553,32 +571,52 @@ class Stream extends ResultsProvider implements Aggregable
         $hashMap = clone $this->joinHashMap;
         $hashMap->clear();
 
-        // The hashmap holds the right rows themselves; a row is wrapped in
-        // [number, row, key values] only when RIGHT and FULL JOIN need its number to
-        // know which rows matched, or a `==` key needs its values compared again.
-        $checkValues = !$condition->hashKeyDecides();
-        $wrap = $keepUnmatchedRight || $checkValues;
-
-        $rightStructure = null;
+        // The hashmap holds the right rows themselves; RIGHT and FULL JOIN wrap a row in
+        // [number, row] to know which rows matched. A row whose key values cannot be
+        // stored under one key waits apart with them, as [number, row, values], and is
+        // listed again under the keys it can match.
+        $wrap = $keepUnmatchedRight;
+        $hasKeys = $condition->hasKeys();
+        $hasListedRight = false;
+        $hasAnyRight = false;
+        /** @var array<int|string, mixed> $rightFields every field of the right rows */
+        $rightFields = [];
         $rightIndex = 0;
         foreach ($join['table']->execute(self::class)->getIterator() as $rightRow) {
-            $rightStructure ??= array_keys($rightRow);
-            $values = $condition->rightValues($rightRow);
-            $key = $condition->hasKeys() ? JoinCondition::hashKey($values) : self::JOIN_ALL_ROWS;
-            if ($key === null) {
-                // A key value NULL matches nothing; only RIGHT and FULL JOIN still need the row.
-                if (!$keepUnmatchedRight) {
-                    continue;
-                }
-                $key = self::JOIN_NO_KEY;
+            if ($keepUnmatchedLeft) {
+                $rightFields += $rightRow;
             }
-            $hashMap->set($key, $wrap ? [$rightIndex++, $rightRow, $checkValues ? $values : null] : $rightRow);
+            if (!$hasKeys) {
+                $hashMap->set(self::JOIN_ALL_ROWS, $wrap ? [$rightIndex++, $rightRow] : $rightRow);
+                continue;
+            }
+
+            $values = $condition->rightValues($rightRow);
+            $key = $condition->hashKey($values);
+            if (is_string($key)) {
+                $hashMap->set($key, $wrap ? [$rightIndex++, $rightRow] : $rightRow);
+            } elseif ($key === null) {
+                // A key value NULL matches nothing; only RIGHT and FULL JOIN still need the row.
+                if ($keepUnmatchedRight) {
+                    $hashMap->set(self::JOIN_NO_KEY, [$rightIndex++, $rightRow]);
+                }
+            } else {
+                $entry = [$rightIndex++, $rightRow, $values];
+                $hashMap->set(self::JOIN_LOOSE, $entry);
+                if ($key === false) {
+                    $hashMap->set(self::JOIN_ANY, $entry);
+                    $hasAnyRight = true;
+                }
+                foreach ($key === false ? [] : $key as $listed) {
+                    $hashMap->set(self::JOIN_LISTED . $listed, $entry);
+                    $hasListedRight = true;
+                }
+            }
         }
         unset($values);
 
-        $rightStructure ??= [];
-
-        $nullRight = array_fill_keys($rightStructure, null);
+        $nullRight = array_fill_keys(array_keys($rightFields), null);
+        unset($rightFields);
         /** @var array<int, true> $matchedRight */
         $matchedRight = [];
         /** @var array<int|string, null> $nullLeft every field of the left rows, NULL */
@@ -597,34 +635,45 @@ class Stream extends ResultsProvider implements Aggregable
                 }
             }
 
-            $leftValues = $condition->leftValues($leftRow);
-            $key = $condition->hasKeys() ? JoinCondition::hashKey($leftValues) : self::JOIN_ALL_ROWS;
-            $matched = false;
-            if ($key !== null) {
-                foreach ($hashMap->get($key) as $entry) {
-                    if ($wrap) {
-                        /** @var array{int, StreamProviderArrayIteratorValue, list<mixed>|null} $entry */
-                        [$entryIndex, $rightRow, $rightValues] = $entry;
-                        if ($checkValues && !$condition->keysMatch($leftValues, $rightValues ?? [])) {
-                            continue;
-                        }
-                    } else {
-                        /** @var StreamProviderArrayIteratorValue $entry */
-                        $entryIndex = null;
-                        $rightRow = $entry;
-                    }
-                    $joinedRow = $leftRow;
-                    $joinedRow[$alias] = $rightRow;
-                    if (!$condition->residualMatches($joinedRow, $rightRow)) {
-                        continue;
-                    }
-                    $matched = true;
-                    if ($entryIndex !== null) {
-                        $matchedRight[$entryIndex] = true;
-                    }
-                    /** @var StreamProviderArrayIteratorValue $joinedRow */
-                    yield $joinedRow;
+            if (!$hasKeys) {
+                $entries = $hashMap->get(self::JOIN_ALL_ROWS);
+                $plain = !$wrap;
+            } else {
+                $leftValues = $condition->leftValues($leftRow);
+                $key = $condition->hashKey($leftValues);
+                if ($key === null) {
+                    $entries = [];
+                    $plain = true;
+                } elseif (is_string($key) && !$hasListedRight && !$hasAnyRight) {
+                    $entries = $hashMap->get($key);
+                    $plain = !$wrap;
+                } else {
+                    $entries = $this->joinCandidates($hashMap, $condition, $leftValues, $key, $wrap);
+                    $plain = false;
                 }
+            }
+
+            $matched = false;
+            foreach ($entries as $entry) {
+                if ($plain) {
+                    /** @var StreamProviderArrayIteratorValue $entry */
+                    $entryIndex = null;
+                    $rightRow = $entry;
+                } else {
+                    /** @var array{int|null, StreamProviderArrayIteratorValue} $entry */
+                    [$entryIndex, $rightRow] = $entry;
+                }
+                $joinedRow = $leftRow;
+                $joinedRow[$alias] = $rightRow;
+                if (!$condition->residualMatches($joinedRow, $rightRow)) {
+                    continue;
+                }
+                $matched = true;
+                if ($entryIndex !== null) {
+                    $matchedRight[$entryIndex] = true;
+                }
+                /** @var StreamProviderArrayIteratorValue $joinedRow */
+                yield $joinedRow;
             }
 
             if (!$matched && $keepUnmatchedLeft) {
@@ -639,8 +688,11 @@ class Stream extends ResultsProvider implements Aggregable
             return;
         }
 
-        foreach ($hashMap->getAll() as $entries) {
-            /** @var array{int, StreamProviderArrayIteratorValue, list<mixed>|null} $entry */
+        foreach ($hashMap->getAll() as $bucket => $entries) {
+            if (self::isListingBucket((string) $bucket)) {
+                continue;
+            }
+            /** @var array{int, StreamProviderArrayIteratorValue} $entry */
             foreach ($entries as $entry) {
                 if (isset($matchedRight[$entry[0]])) {
                     continue;
@@ -651,6 +703,86 @@ class Stream extends ResultsProvider implements Aggregable
                 yield $joinedRow;
             }
         }
+    }
+
+    /**
+     * The right rows a left row is compared with when the hashmap alone cannot decide,
+     * as [number, row], number null when the rows are not numbered:
+     *  - a key: the rows stored under it, and the rows without a key of their own that
+     *    are listed under it or can match any key, whose key values match;
+     *  - a list of keys: the rows stored under them, and every row without a key of
+     *    its own, whose key values match;
+     *  - false: every right row whose key values match.
+     *
+     * @param list<mixed> $leftValues
+     * @param string|list<string>|false $key
+     * @return list<array{int|null, StreamProviderArrayIteratorValue}>
+     */
+    private function joinCandidates(
+        JoinHashmap $hashMap,
+        JoinCondition $condition,
+        array $leftValues,
+        string|array|false $key,
+        bool $wrap
+    ): array {
+        $candidates = [];
+        if (is_string($key)) {
+            foreach ($hashMap->get($key) as $entry) {
+                $candidates[] = $wrap ? $entry : [null, $entry];
+            }
+            foreach ([self::JOIN_LISTED . $key, self::JOIN_ANY] as $bucket) {
+                /** @var array{int, StreamProviderArrayIteratorValue, list<mixed>} $entry */
+                foreach ($hashMap->get($bucket) as $entry) {
+                    if ($condition->keysMatch($leftValues, $entry[2])) {
+                        $candidates[] = [$entry[0], $entry[1]];
+                    }
+                }
+            }
+            /** @var list<array{int|null, StreamProviderArrayIteratorValue}> $candidates */
+            return $candidates;
+        }
+
+        if ($key === false) {
+            $buckets = $hashMap->getAll();
+        } else {
+            $buckets = [self::JOIN_LOOSE => $hashMap->get(self::JOIN_LOOSE)];
+            foreach ($key as $listed) {
+                $buckets[$listed] = $hashMap->get($listed);
+            }
+        }
+
+        foreach ($buckets as $bucket => $entries) {
+            $bucket = (string) $bucket;
+            if ($bucket === self::JOIN_NO_KEY || self::isListingBucket($bucket)) {
+                continue;
+            }
+            $loose = $bucket === self::JOIN_LOOSE;
+            foreach ($entries as $entry) {
+                if ($loose) {
+                    /** @var array{int, StreamProviderArrayIteratorValue, list<mixed>} $entry */
+                    [$entryIndex, $rightRow, $rightValues] = $entry;
+                } else {
+                    /** @var array{int|null, StreamProviderArrayIteratorValue} $pair */
+                    $pair = $wrap ? $entry : [null, $entry];
+                    [$entryIndex, $rightRow] = $pair;
+                    $rightValues = $condition->rightValues($rightRow);
+                }
+                if ($condition->keysMatch($leftValues, $rightValues)) {
+                    $candidates[] = [$entryIndex, $rightRow];
+                }
+            }
+        }
+
+        /** @var list<array{int|null, StreamProviderArrayIteratorValue}> $candidates */
+        return $candidates;
+    }
+
+    /**
+     * Whether a hashmap entry only lists again rows stored under {@see JOIN_LOOSE}.
+     */
+    private static function isListingBucket(string $bucket): bool
+    {
+        return $bucket === self::JOIN_ANY || str_starts_with($bucket, self::JOIN_LISTED);
     }
 
     /** @var array<int, JoinCondition> by index of the join */
@@ -913,7 +1045,8 @@ class Stream extends ResultsProvider implements Aggregable
                 ? $this->removeQuotes($finalField)
                 : $this->removeAllBackticks($finalField);
             if ($fieldName === Query::SELECT_ALL) {
-                $result = array_merge($result, $this->withoutFromAlias($item));
+                // array_replace() keeps integer keys, which array_merge() renumbers.
+                $result = array_replace($result, $this->withoutFromAlias($item));
                 continue;
             } elseif (str_ends_with($fieldData['originField'], '.*')) {
                 $expanded = $this->accessNestedValue(
@@ -923,7 +1056,7 @@ class Stream extends ResultsProvider implements Aggregable
                 );
                 if (is_array($expanded)) {
                     $this->detectAmbiguousFields($result, $expanded, $fieldData['originField']);
-                    $result = array_merge($result, $expanded);
+                    $result = array_replace($result, $expanded);
                 }
                 continue;
             } elseif (($fieldData['aggregate'] ?? null) !== null) {

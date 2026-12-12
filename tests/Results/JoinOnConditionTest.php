@@ -6,7 +6,6 @@ use FQL\Enum\Operator;
 use FQL\Exception\AliasException;
 use FQL\Exception\JoinException;
 use FQL\Query\Provider;
-use FQL\Results\JoinCondition;
 use FQL\Stream\Json;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -445,33 +444,261 @@ class JoinOnConditionTest extends TestCase
     }
 
     /**
-     * @return array<string, array{list<mixed>, ?string}>
+     * Key values PHP `==` finds equal across kinds; the hashmap must not keep them apart.
+     *
+     * @return array<string, array{mixed, mixed}>
      */
-    public static function hashKeys(): array
+    public static function keysOfDifferentKinds(): array
     {
         return [
-            'int' => [[1], 'n:1'],
-            'numeric string' => [['1'], 'n:1'],
-            'leading zero' => [['01'], 'n:1'],
-            'integral float' => [[1.0], 'n:1'],
-            'float' => [[1.5], 'n:1.5'],
-            'decimal comma' => [['1,5'], 'n:1.5'],
-            'string' => [['abc'], 's:abc'],
-            'bool' => [[true], 'b:1'],
-            'several' => [[1, 'abc'], '3|n:15|s:abc'],
-            'null' => [[null], null],
-            'empty string' => [[''], null],
-            'one null of several' => [[1, null], null],
+            'true and 2' => [true, 2],
+            'false and "0"' => [false, '0'],
+            'true and "abc"' => [true, 'abc'],
+            '2^53 + 1 and the float 2^53' => [9007199254740993, 9007199254740992.0],
+            "\"'1'\" and 1" => ["'1'", 1],
+            '"1." and 1' => ['1.', 1],
+            '-0.0 and 0' => [-0.0, 0],
+            'arrays with the keys in another order' => [['a' => 1, 'b' => 2], ['b' => 2, 'a' => 1]],
+            '[1] and ["1"]' => [[1], ['1']],
+        ];
+    }
+
+    #[DataProvider('keysOfDifferentKinds')]
+    public function testKeysOfDifferentKindsJoinAsWhereComparesThem(mixed $left, mixed $right): void
+    {
+        $this->assertTrue(Operator::EQUAL->evaluate($left, $right));
+        $this->assertFalse(Operator::EQUAL_STRICT->evaluate($left, $right));
+        $leftRows = [['id' => 1, 'k' => $left], ['id' => 2, 'k' => 'other'], ['id' => 3, 'k' => 7]];
+        $rightRows = [['rid' => 8, 'k' => 'none'], ['rid' => 9, 'k' => $right], ['rid' => 10, 'k' => 7]];
+
+        $join = function (string $on) use ($leftRows, $rightRows): array {
+            $pairs = array_map(
+                fn (array $row): array => [$row['id'], $row['pr']['rid']],
+                $this->joinStrings($leftRows, $rightRows, 'inner', $on)
+            );
+            sort($pairs);
+            return $pairs;
+        };
+        // The pairs WHERE finds equal (`true` also equals 'none' and 7).
+        $expected = [];
+        foreach ($leftRows as $leftRow) {
+            foreach ($rightRows as $rightRow) {
+                if (Operator::EQUAL->evaluate($leftRow['k'], $rightRow['k'])) {
+                    $expected[] = [$leftRow['id'], $rightRow['rid']];
+                }
+            }
+        }
+        sort($expected);
+
+        $this->assertContains([1, 9], $expected);
+        $this->assertSame($expected, $join('p.k = pr.k'));
+        $this->assertSame($expected, $join('pr.k = p.k'));
+        $this->assertSame([[3, 10]], $join('p.k == pr.k'));
+    }
+
+    public function testStrictKeysKeepStringsThatLookLikeOtherTypes(): void
+    {
+        $values = ['NULL', 'null', 'true', 'false', '1', 1, null, true];
+        $leftRows = array_map(fn (mixed $k, int $i): array => ['id' => $i, 'k' => $k], $values, array_keys($values));
+        $rightRows = array_map(fn (mixed $k, int $i): array => ['rid' => $i, 'k' => $k], $values, array_keys($values));
+
+        $rows = $this->joinStrings($leftRows, $rightRows, 'inner', 'p.k == pr.k');
+
+        // Each string matches itself only; NULL matches nothing.
+        $this->assertSame(
+            [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [7, 7]],
+            array_map(fn (array $row): array => [$row['id'], $row['pr']['rid']], $rows)
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function equivalentConditions(): array
+    {
+        return [
+            'key' => ['p.id = productId'],
+            'key, reversed' => ['productId = p.id'],
+            'key OR a condition never true' => ['p.id = productId OR p.id != p.id'],
+            'key in parentheses' => ['(p.id = productId)'],
+            'key AND a condition always true' => ['p.id = productId AND 1 = 1'],
+            'key AND the same key' => ['p.id = productId AND productId = p.id'],
         ];
     }
 
     /**
-     * @param list<mixed> $values
+     * Whether a comparison is looked up in the hashmap or evaluated for each pair, a
+     * column without a prefix belongs to the same table.
      */
-    #[DataProvider('hashKeys')]
-    public function testHashKeyMatchesValuesAsEqualityDoes(array $values, ?string $expected): void
+    #[DataProvider('equivalentConditions')]
+    public function testUnprefixedColumnMeansTheSameWhetherOrNotItIsAKey(string $on): void
     {
-        $this->assertSame($expected, JoinCondition::hashKey($values));
+        $leftRows = [['id' => 1, 'productId' => 2]];
+        $rightRows = [['productId' => 1, 'v' => 'one'], ['productId' => 2, 'v' => 'two']];
+
+        $rows = $this->joinStrings($leftRows, $rightRows, 'left', $on);
+
+        $this->assertSame([['id' => 1, 'productId' => 2, 'pr' => ['productId' => 1, 'v' => 'one']]], $rows);
+    }
+
+    public function testNullInTheLeftRowDoesNotReadTheRightRow(): void
+    {
+        $leftRows = [['id' => 1, 'x' => null]];
+        $rightRows = [['id' => 1, 'x' => 5]];
+
+        // An unprefixed column compared with a literal belongs to the tables before the join.
+        $this->assertSame([], $this->joinStrings($leftRows, $rightRows, 'inner', 'p.id = pr.id AND x = 5'));
+        $this->assertCount(1, $this->joinStrings($leftRows, $rightRows, 'inner', 'p.id = pr.id AND pr.x = 5'));
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function nullKeyConditions(): array
+    {
+        return [
+            'key' => ['p.k = pr.k', 0],
+            'key in parentheses' => ['(p.k = pr.k)', 0],
+            'key OR a condition never true' => ['p.k = pr.k OR 1 = 0', 0],
+            'strict key OR a condition never true' => ['p.k == pr.k OR 1 = 0', 0],
+            'IS NULL on both sides, as in WHERE' => ['p.k IS NULL AND pr.k IS NULL', 1],
+        ];
+    }
+
+    #[DataProvider('nullKeyConditions')]
+    public function testNullKeysMatchNothingWhereverTheComparisonStands(string $on, int $count): void
+    {
+        $rows = $this->joinStrings([['id' => 1, 'k' => null]], [['k' => null]], 'inner', $on);
+
+        $this->assertCount($count, $rows);
+    }
+
+    /**
+     * @return array<string, array{string, list<array<int|string, mixed>>}>
+     */
+    public static function projectionsWithIntegerKeys(): array
+    {
+        $right = [7 => 'seven', 'rid' => 1];
+        return [
+            'SELECT *' => ['SELECT *', [[5 => 'five', 'id' => 1, 'r' => $right]]],
+            'SELECT l.*' => ['SELECT l.*', [[5 => 'five', 'id' => 1]]],
+            'SELECT r.*' => ['SELECT r.*', [[7 => 'seven', 'rid' => 1]]],
+            'SELECT *, r.*' => ['SELECT *, r.*', [[5 => 'five', 'id' => 1, 'r' => $right, 7 => 'seven', 'rid' => 1]]],
+            'SELECT l.id AS first, *' => ['SELECT l.id AS first, *', [['first' => 1, 5 => 'five', 'id' => 1, 'r' => $right]]],
+            'SELECT l.*, r.rid AS x' => ['SELECT l.*, r.rid AS x', [[5 => 'five', 'id' => 1, 'x' => 1]]],
+        ];
+    }
+
+    /**
+     * @param list<array<int|string, mixed>> $expected
+     */
+    #[DataProvider('projectionsWithIntegerKeys')]
+    public function testProjectionsKeepIntegerKeys(string $select, array $expected): void
+    {
+        $this->write('left.json', [[5 => 'five', 'id' => 1]]);
+        $this->write('right.json', [[7 => 'seven', 'rid' => 1]]);
+
+        $rows = $this->rows("$select FROM json({DIR}/left.json) AS l JOIN json({DIR}/right.json) AS r ON l.id = r.rid");
+
+        $this->assertSame($expected, $rows);
+    }
+
+    public function testFluentOnTakesTheNamedArgumentsOfEarlierVersions(): void
+    {
+        $positional = $this->products()->innerJoin($this->pricelist(), 'pr')
+            ->on('p.id', Operator::EQUAL, 'pr.productId');
+        $named = $this->products()->innerJoin($this->pricelist(), 'pr')
+            ->on(leftKey: 'p.id', operator: Operator::EQUAL, rightKey: 'pr.productId');
+        $whole = $this->products()->innerJoin($this->pricelist(), 'pr')
+            ->on(leftKey: 'p.id = pr.productId');
+
+        $expected = iterator_to_array($positional->execute()->fetchAll(), false);
+        $this->assertCount(4, $expected);
+        $this->assertSame($expected, iterator_to_array($named->execute()->fetchAll(), false));
+        $this->assertSame($expected, iterator_to_array($whole->execute()->fetchAll(), false));
+    }
+
+    /**
+     * @return array<string, array{bool, ?Operator, ?string}>
+     */
+    public static function invalidOnArguments(): array
+    {
+        return [
+            'condition group, operator and key' => [true, Operator::GREATER_THAN, 'pr.price'],
+            'condition group and operator' => [true, Operator::EQUAL, null],
+            'condition group and right key' => [true, null, 'pr.productId'],
+            'left key and right key' => [false, null, 'pr.productId'],
+            'left key and operator' => [false, Operator::EQUAL, null],
+        ];
+    }
+
+    #[DataProvider('invalidOnArguments')]
+    public function testFluentOnRejectsArgumentsOfNeitherForm(bool $group, ?Operator $operator, ?string $rightKey): void
+    {
+        $leftKey = $group ? \FQL\Sql\Provider::parseCondition('p.id = pr.productId') : 'p.id';
+
+        $this->expectException(JoinException::class);
+        $this->expectExceptionMessage('ON takes either a whole condition, or a left key, an operator and a right key');
+        $this->products()->innerJoin($this->pricelist(), 'pr')->on($leftKey, $operator, $rightKey);
+    }
+
+    public function testUnmatchedRowsGetEveryFieldOfTheOtherTable(): void
+    {
+        $leftRows = [['id' => 1], ['id' => 2, 'name' => 'second'], ['id' => 3]];
+        $rightRows = [['id' => 1, 'price' => 100], ['id' => 4, 'price' => 200, 'currency' => 'CZK']];
+        $nullRight = ['id' => null, 'price' => null, 'currency' => null];
+
+        $this->assertSame([
+            ['id' => 1, 'pr' => ['id' => 1, 'price' => 100]],
+            ['id' => 2, 'name' => 'second', 'pr' => $nullRight],
+            ['id' => 3, 'pr' => $nullRight],
+        ], $this->joinStrings($leftRows, $rightRows, 'left', 'p.id = pr.id'));
+
+        $this->assertSame([
+            ['id' => 1, 'pr' => ['id' => 1, 'price' => 100]],
+            ['id' => null, 'name' => null, 'pr' => ['id' => 4, 'price' => 200, 'currency' => 'CZK']],
+        ], $this->joinStrings($leftRows, $rightRows, 'right', 'p.id = pr.id'));
+
+        $this->assertSame([
+            ['id' => 1, 'pr' => ['id' => 1, 'price' => 100]],
+            ['id' => 2, 'name' => 'second', 'pr' => $nullRight],
+            ['id' => 3, 'pr' => $nullRight],
+            ['id' => null, 'name' => null, 'pr' => ['id' => 4, 'price' => 200, 'currency' => 'CZK']],
+        ], $this->joinStrings($leftRows, $rightRows, 'full', 'p.id = pr.id'));
+    }
+
+    public function testUnmatchedRowsOfAnEmptyTable(): void
+    {
+        $this->assertSame(
+            [['id' => 1, 'pr' => []]],
+            $this->joinStrings([['id' => 1]], [], 'left', 'p.id = pr.id')
+        );
+        $this->assertSame(
+            [['pr' => ['id' => 1]]],
+            $this->joinStrings([], [['id' => 1]], 'right', 'p.id = pr.id')
+        );
+    }
+
+    /**
+     * Joins two lists of rows given as JSON strings: FROM the left rows AS p, JOIN the
+     * right rows AS pr, without SELECT.
+     *
+     * @param list<array<int|string, mixed>> $leftRows
+     * @param list<array<int|string, mixed>> $rightRows
+     * @return list<array<int|string, mixed>>
+     */
+    private function joinStrings(array $leftRows, array $rightRows, string $type, string $on): array
+    {
+        $left = Json::string((string) json_encode($leftRows, JSON_PRESERVE_ZERO_FRACTION))->query()->from('*')->as('p');
+        $right = Json::string((string) json_encode($rightRows, JSON_PRESERVE_ZERO_FRACTION))->query();
+        $query = match ($type) {
+            'left' => $left->leftJoin($right, 'pr'),
+            'right' => $left->rightJoin($right, 'pr'),
+            'full' => $left->fullJoin($right, 'pr'),
+            default => $left->innerJoin($right, 'pr'),
+        };
+
+        return iterator_to_array($query->on($on)->execute()->fetchAll(), false);
     }
 
     /**

@@ -564,9 +564,14 @@ interface Query extends \Stringable
      *
      * A column prefixed with the JOIN alias belongs to the joined table, one prefixed
      * with the FROM alias or an earlier JOIN alias to the tables before it.
+     *
+     * @param string|ConditionGroupNode $leftKey the left key, or the whole condition
+     *     when it is the only argument
+     * @throws \FQL\Exception\JoinException without a join, or with arguments of
+     *     neither form
      */
     public function on(
-        string|ConditionGroupNode $condition,
+        string|ConditionGroupNode $leftKey,
         ?Operator $operator = null,
         ?string $rightKey = null
     ): Query;

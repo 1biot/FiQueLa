@@ -83,12 +83,12 @@ trait Joinable
      *   expressions), in either order;
      * - `on('p.id = pr.productId AND pr.currency = "CZK"')` takes a whole condition
      *   written as in WHERE: any operator, AND/OR/XOR, parentheses, expressions;
-     * - a parsed condition group (used by the SQL builder).
+     * - a parsed condition group (used by the SQL builder), alone.
      *
-     * @throws Exception\JoinException without a join, or with only some of the arguments
+     * @throws Exception\JoinException without a join, or with arguments of neither form
      */
     public function on(
-        string|ConditionGroupNode $condition,
+        string|ConditionGroupNode $leftKey,
         ?Enum\Operator $operator = null,
         ?string $rightKey = null
     ): Query {
@@ -97,15 +97,16 @@ trait Joinable
             throw new Exception\JoinException('Cannot use "ON" condition without a join');
         }
 
-        if ($condition instanceof ConditionGroupNode) {
-            $group = $condition;
-        } elseif ($operator === null && $rightKey === null) {
-            $group = Sql\Provider::parseCondition($condition);
-        } elseif ($operator !== null && $rightKey !== null) {
+        $whole = $operator === null && $rightKey === null;
+        if ($leftKey instanceof ConditionGroupNode && $whole) {
+            $group = $leftKey;
+        } elseif (is_string($leftKey) && $whole) {
+            $group = Sql\Provider::parseCondition($leftKey);
+        } elseif (is_string($leftKey) && $operator !== null && $rightKey !== null) {
             $group = new ConditionGroupNode([[
                 'logical' => Enum\LogicalOperator::AND,
                 'condition' => new ConditionExpressionNode(
-                    $this->joinOperand($condition),
+                    $this->joinOperand($leftKey),
                     $operator,
                     $this->joinOperand($rightKey),
                     Position::synthetic()
