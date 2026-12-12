@@ -82,6 +82,47 @@ class AbsolutePathBasePathTest extends TestCase
         }
     }
 
+    public function testDotDotAfterASymlinkFollowsTheLink(): void
+    {
+        // base/shortcut -> base/current/products: shortcut/.. is base/current, not base.
+        $this->makeShortcut();
+        file_put_contents($this->base . '/current/data.json', '[{"file":"current"}]');
+        file_put_contents($this->base . '/data.json', '[{"file":"base"}]');
+
+        foreach ([$this->base . '/shortcut/../data.json', 'shortcut/../data.json'] as $path) {
+            $sql = sprintf('SELECT file FROM json(%s)', $path);
+            $rows = iterator_to_array(Provider::compile($sql, $this->base)->toQuery()->execute()->fetchAll(), false);
+            $this->assertSame([['file' => 'current']], $rows, $path);
+        }
+    }
+
+    public function testNewIntoTargetAfterASymlinkAndDotDotFollowsTheLink(): void
+    {
+        $this->makeShortcut();
+        $sql = sprintf('SELECT id FROM json(products.json) INTO csv(%s/shortcut/../new/ids.csv)', $this->base);
+        $query = Provider::compile($sql, $this->base)->toQuery();
+
+        $into = $query->getInto();
+        $this->assertInstanceOf(FileQuery::class, $into);
+        $expected = implode(DIRECTORY_SEPARATOR, [realpath($this->base), 'current', 'new', 'ids.csv']);
+        $this->assertSame($expected, $into->file);
+
+        $query->execute()->into($into);
+        $this->assertSame("id\n1\n2\n", file_get_contents($expected));
+        $this->assertDirectoryDoesNotExist($this->base . '/new');
+    }
+
+    public function testDotDotAfterASymlinkOutOfTheBaseIsOutside(): void
+    {
+        // base/away -> outside/deep: away/../products.json is outside/products.json.
+        mkdir($this->dir . '/outside/deep', 0775, true);
+        file_put_contents($this->dir . '/outside/products.json', '[{"id":9}]');
+        symlink($this->dir . '/outside/deep', $this->base . '/away');
+
+        $this->expectException(PathOutsideBaseException::class);
+        Provider::compile(sprintf('SELECT id FROM json(%s/away/../products.json)', $this->base), $this->base)->toQuery();
+    }
+
     public function testLintReadsAbsolutePathsAgainstTheBase(): void
     {
         $sql = sprintf(
@@ -116,6 +157,12 @@ class AbsolutePathBasePathTest extends TestCase
         $sql = sprintf('SELECT id FROM json(%s/outside.json)', $this->dir);
         $rows = iterator_to_array(Provider::compile($sql)->toQuery()->execute()->fetchAll(), false);
         $this->assertSame([['id' => 3]], $rows);
+    }
+
+    private function makeShortcut(): void
+    {
+        mkdir($this->base . '/current/products', 0775, true);
+        symlink($this->base . '/current/products', $this->base . '/shortcut');
     }
 
     private function remove(string $path): void

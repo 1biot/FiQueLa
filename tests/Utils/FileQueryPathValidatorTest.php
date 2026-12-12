@@ -176,6 +176,40 @@ class FileQueryPathValidatorTest extends TestCase
         }
     }
 
+    public function testDotDotAfterASymlinkIsResolvedByTheFileSystem(): void
+    {
+        // base/shortcut -> base/current/products, two files named data.json.
+        mkdir($this->basePath . '/current/products', 0775, true);
+        file_put_contents($this->basePath . '/current/data.json', '{"file":"current"}');
+        file_put_contents($this->basePath . '/data.json', '{"file":"base"}');
+        symlink($this->basePath . '/current/products', $this->basePath . '/shortcut');
+        $real = (string) realpath($this->basePath);
+        $current = $real . DIRECTORY_SEPARATOR . 'current';
+
+        foreach ([$this->basePath . '/shortcut/../data.json', 'shortcut/../data.json'] as $path) {
+            $validated = FileQueryPathValidator::validate(new FileQuery(sprintf('json(%s)', $path)), $this->basePath);
+            $this->assertSame($current . DIRECTORY_SEPARATOR . 'data.json', $validated->file, $path);
+            $this->assertSame('{"file":"current"}', file_get_contents((string) $validated->file));
+        }
+
+        // A new target: the nearest existing folder resolved, the rest appended.
+        $this->assertSame(
+            implode(DIRECTORY_SEPARATOR, [$current, 'new', 'out.csv']),
+            FileQueryPathValidator::validate(
+                new FileQuery(sprintf('csv(%s/shortcut/../new/out.csv)', $this->basePath)),
+                $this->basePath,
+                false
+            )->file
+        );
+        $this->assertSame(
+            implode(DIRECTORY_SEPARATOR, [$current, 'products', 'out.csv']),
+            FileQueryPathValidator::validate(new FileQuery('csv(shortcut/new/../out.csv)'), $this->basePath, false)->file
+        );
+        // A missing file there is not found, not outside.
+        $this->expectException(PathNotFoundException::class);
+        FileQueryPathValidator::validate(new FileQuery('json(shortcut/../missing.json)'), $this->basePath);
+    }
+
     public function testRelativePathsAreJoinedToTheBaseAsBefore(): void
     {
         $base = $this->basePath . '/input';
@@ -208,6 +242,11 @@ class FileQueryPathValidatorTest extends TestCase
         ];
     }
 
+    /**
+     * The file system resolves `..` (after symlinks); without symlinks that is what
+     * normalizePath() gives, and what the part of an INTO target that does not exist
+     * yet becomes.
+     */
     #[\PHPUnit\Framework\Attributes\DataProvider('windowsPaths')]
     public function testWindowsPathsAgainstTheBase(string $base, string $file, string $requested, bool $inside): void
     {
@@ -217,7 +256,9 @@ class FileQueryPathValidatorTest extends TestCase
 
         /** @var string $normalizedBase */
         $normalizedBase = $normalize->invoke(null, $base);
-        $path = $requestedPath->invoke(null, $normalizedBase, $file);
+        /** @var string $written */
+        $written = $requestedPath->invoke(null, $normalizedBase, $file);
+        $path = $normalize->invoke(null, $written);
 
         $this->assertSame($requested, $path);
         $this->assertSame($inside, $within->invoke(null, $path, $normalizedBase));
@@ -240,7 +281,7 @@ class FileQueryPathValidatorTest extends TestCase
             }
 
             $itemPath = $path . DIRECTORY_SEPARATOR . $item;
-            if (is_dir($itemPath)) {
+            if (is_dir($itemPath) && !is_link($itemPath)) {
                 $this->removeDirectory($itemPath);
             } else {
                 unlink($itemPath);

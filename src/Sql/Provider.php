@@ -36,8 +36,9 @@ final class Provider
 {
     /**
      * With `$basePath`, a relative file path (FROM, JOIN, INTO) is joined to it and an
-     * absolute path is taken as written; either must lie inside the base path, or the
-     * query throws {@see \FQL\Exception\PathOutsideBaseException}.
+     * absolute path is taken as written; either is resolved by the file system (each
+     * `..` after the symlink before it) and must lie inside the base path, or the query
+     * throws {@see \FQL\Exception\PathOutsideBaseException}.
      */
     public static function compile(string $sql, ?string $basePath = null): Compiler
     {

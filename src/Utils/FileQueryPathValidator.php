@@ -11,8 +11,11 @@ use FQL\Query\FileQuery;
  * Resolves the file of a FileQuery against a base path and refuses files outside it.
  *
  * A relative path is joined to the base path; an absolute path (`/data/a.json`,
- * `C:\data\a.json`) is taken as written. Either must lie inside the base path once
- * `.`, `..` and symlinks are resolved.
+ * `C:\data\a.json`) is taken as written. Either is resolved by the file system, as
+ * opening it would: each `..` after the symlink before it, so with `shortcut` a link to
+ * `current/products`, `shortcut/../data.json` is `current/data.json`. The result must
+ * lie inside the resolved base path. A file that does not exist yet (an INTO target) is
+ * the resolved path of its nearest existing folder and the rest as written.
  */
 class FileQueryPathValidator
 {
@@ -32,53 +35,36 @@ class FileQueryPathValidator
             throw new InvalidFormatException('Invalid path of file');
         }
 
-        $normalizedBasePath = self::normalizePath($basePath);
-        $requestedPath = self::requestedPath($normalizedBasePath, $fileQuery->file);
-
-        $validationPath = $mustExist
+        $requestedPath = self::requestedPath($resolvedBasePath, $fileQuery->file);
+        $resolvedPath = $mustExist
             ? realpath($requestedPath)
-            : self::resolveNearestExistingPath($requestedPath);
+            : self::resolveFromNearestExisting($requestedPath);
 
-        if ($validationPath === false) {
+        if ($resolvedPath === false) {
             // A missing file that would lie outside the base anyway is reported as outside.
-            throw self::isPathWithinBase($requestedPath, $normalizedBasePath)
-                || self::isPathWithinBase($requestedPath, $resolvedBasePath)
+            $wouldBe = $mustExist ? self::resolveFromNearestExisting($requestedPath) : false;
+            throw $wouldBe !== false && self::isPathWithinBase($wouldBe, $resolvedBasePath)
                 ? PathNotFoundException::create($fileQuery->file, $basePath)
                 : PathOutsideBaseException::create($fileQuery->file, $basePath);
         }
-        if (!self::isPathWithinBase($validationPath, $resolvedBasePath)) {
+        if (!self::isPathWithinBase($resolvedPath, $resolvedBasePath)) {
             throw PathOutsideBaseException::create($fileQuery->file, $basePath);
         }
 
-        if ($mustExist) {
-            return $fileQuery->withFile($validationPath);
-        }
-
-        // The target under the resolved base: the path relative to the base as it is
-        // written (or as it resolves), or, for a path that reaches the base only
-        // through a symlink, the nearest existing folder resolved and the rest as written.
-        foreach ([$normalizedBasePath, $resolvedBasePath] as $base) {
-            if (self::isPathWithinBase($requestedPath, $base)) {
-                return $fileQuery->withFile(
-                    self::joinPath($resolvedBasePath, substr($requestedPath, strlen(rtrim($base, DIRECTORY_SEPARATOR))))
-                );
-            }
-        }
-
-        // Exists: $validationPath is its real path.
-        $nearest = self::nearestExistingPath($requestedPath) ?? $requestedPath;
-        return $fileQuery->withFile(self::joinPath($validationPath, substr($requestedPath, strlen($nearest))));
+        return $fileQuery->withFile($resolvedPath);
     }
 
     /**
-     * The path of a file as the base path sees it, normalized: an absolute path as
-     * written, a relative one joined to the base.
+     * The path of a file as written, `/` and `\` read as the directory separator: an
+     * absolute path as it is, a relative one joined to the resolved base. `.` and `..`
+     * are left to the file system.
      */
-    private static function requestedPath(string $normalizedBasePath, string $file): string
+    private static function requestedPath(string $resolvedBasePath, string $file): string
     {
+        $file = (string) preg_replace('#[\\\\/]+#', DIRECTORY_SEPARATOR, $file);
         return self::isAbsolutePath($file)
-            ? self::normalizePath($file)
-            : self::normalizePath($normalizedBasePath . DIRECTORY_SEPARATOR . $file);
+            ? $file
+            : rtrim($resolvedBasePath, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $file;
     }
 
     private static function isAbsolutePath(string $path): bool
@@ -88,38 +74,30 @@ class FileQueryPathValidator
             || str_starts_with($path, '\\');
     }
 
-    private static function joinPath(string $directory, string $rest): string
-    {
-        $rest = ltrim($rest, DIRECTORY_SEPARATOR);
-        return $rest === ''
-            ? $directory
-            : rtrim($directory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $rest;
-    }
-
-    private static function resolveNearestExistingPath(string $path): string|false
-    {
-        $candidate = self::nearestExistingPath($path);
-        return $candidate === null ? false : realpath($candidate);
-    }
-
     /**
-     * The path itself or its nearest ancestor that exists, as written; null when
-     * none does.
+     * The path with its longest existing part resolved by the file system (symlinks,
+     * `.` and `..`) and the rest, which does not exist yet, appended and normalized;
+     * false when no part of it exists (another drive).
      */
-    private static function nearestExistingPath(string $path): ?string
+    private static function resolveFromNearestExisting(string $path): string|false
     {
-        $candidate = $path;
-
-        while (!file_exists($candidate)) {
-            $parent = dirname($candidate);
-            if ($parent === $candidate) {
-                return null;
+        $existing = $path;
+        while (!file_exists($existing)) {
+            $parent = dirname($existing);
+            if ($parent === $existing) {
+                return false;
             }
-
-            $candidate = $parent;
+            $existing = $parent;
         }
 
-        return $candidate;
+        $resolved = realpath($existing);
+        if ($resolved === false) {
+            return false;
+        }
+        $rest = substr($path, strlen($existing));
+        return trim($rest, '\\/') === ''
+            ? $resolved
+            : self::normalizePath($resolved . DIRECTORY_SEPARATOR . $rest);
     }
 
     private static function isPathWithinBase(string $path, string $basePath): bool
