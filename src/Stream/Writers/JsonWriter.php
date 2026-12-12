@@ -7,7 +7,7 @@ use FQL\Query\FileQuery;
 
 class JsonWriter implements Writer
 {
-    /** @var array<int, array<string, mixed>> */
+    /** @var list<array<int|string, mixed>|object> */
     private array $rows = [];
 
     public function __construct(private readonly FileQuery $fileQuery)
@@ -15,11 +15,13 @@ class JsonWriter implements Writer
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
      */
     public function write(array $row): void
     {
-        $this->rows[] = $row;
+        // A row is a JSON object even when its keys are 0, 1, … (json_encode()
+        // would write such an array as a JSON array).
+        $this->rows[] = $row !== [] && array_is_list($row) ? (object) $row : $row;
     }
 
     public function close(): void

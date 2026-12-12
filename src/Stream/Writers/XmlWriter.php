@@ -16,10 +16,13 @@ use FQL\Query\FileQuery;
  * - `value` is the element's text when it sits only next to `@attributes`;
  * - a scalar is text, `null` an empty element.
  *
+ * The row's columns are always named elements, also when their keys are 0, 1, …
+ * (a CSV read with `useHeader: "0"`); a list is a list only inside a column.
+ *
  * Names that are not valid XML names are rewritten: every character that may not
  * appear in a name (space, `:`, `/`, …) becomes `_` (diacritics stay), and `field_`
- * is prepended when the name does not start with a letter or `_`. Use aliases for
- * exact names.
+ * is prepended when the name does not start with a letter or `_`, so the column `0`
+ * is `<field_0>`. Use aliases for exact names.
  */
 class XmlWriter implements Writer
 {
@@ -53,11 +56,11 @@ class XmlWriter implements Writer
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
      */
     public function write(array $row): void
     {
-        $this->writeElement($this->rowElement, $row);
+        $this->writeElement($this->rowElement, $row, true);
     }
 
     public function close(): void
@@ -89,7 +92,10 @@ class XmlWriter implements Writer
         $this->writeElement($name, $value);
     }
 
-    private function writeElement(string $name, mixed $value): void
+    /**
+     * @param bool $row the value is a row: its keys are column names, even 0, 1, …
+     */
+    private function writeElement(string $name, mixed $value, bool $row = false): void
     {
         $this->writer->startElement($this->sanitizeElementName($name));
 
@@ -99,7 +105,7 @@ class XmlWriter implements Writer
             return;
         }
 
-        if (array_is_list($value)) {
+        if (!$row && array_is_list($value)) {
             // A list directly inside a list has no name of its own.
             foreach ($value as $item) {
                 $this->writeElement(self::LIST_ITEM_ELEMENT, $item);

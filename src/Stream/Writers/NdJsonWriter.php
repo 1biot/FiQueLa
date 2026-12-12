@@ -19,7 +19,7 @@ class NdJsonWriter implements Writer
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
      */
     public function write(array $row): void
     {
@@ -27,7 +27,12 @@ class NdJsonWriter implements Writer
             return;
         }
 
-        $json = json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        // A row is a JSON object even when its keys are 0, 1, … (json_encode()
+        // would write such an array as a JSON array).
+        $json = json_encode(
+            $row !== [] && array_is_list($row) ? (object) $row : $row,
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+        );
         if ($json === false) {
             return;
         }

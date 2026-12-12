@@ -289,6 +289,11 @@ SELECT * FROM json(data.json).root.items INTO xlsx(data.xlsx).Sheet1.A1
 
 Supported output formats: **CSV**, **JSON**, **NDJSON**, **XML**, **XLSX**, **ODS**.
 
+Columns with integer keys, as a CSV read with `useHeader: "0"` has them, are named by the key as text: JSON and
+NDJSON write objects with the keys `"0"`, `"1"`, …, CSV, XLSX and ODS the header `0,1,…`. An XML name cannot start
+with a digit, so the column `0` is the element `<field_0>`; the writer prepends `field_` to every name that does not
+start with a letter or `_`.
+
 ### Functions
 
 **String:** `CONCAT`, `CONCAT_WS`, `UPPER`, `LOWER`, `SUBSTRING`, `REPLACE`, `LPAD`, `RPAD`, `EXPLODE`, `IMPLODE`, `LOCATE`, `REVERSE`, `MATCH AGAINST`

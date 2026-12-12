@@ -211,14 +211,9 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
         $writer = WriterFactory::create($fileQuery);
         try {
             foreach ($this->getIterator() as $row) {
-                $writerRow = [];
-                foreach ($row as $key => $value) {
-                    if (is_string($key)) {
-                        $writerRow[$key] = $value;
-                    }
-                }
-
-                $writer->write($writerRow);
+                // Every column, integer keys too (a CSV read with useHeader: "0"):
+                // each writer names such a column by its key as text.
+                $writer->write($row);
                 $this->lastIntoWriteCount++;
             }
         } finally {

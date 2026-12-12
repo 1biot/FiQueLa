@@ -35,7 +35,7 @@ abstract class AbstractSpreadsheetWriter implements Writer
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
      */
     public function write(array $row): void
     {
@@ -45,7 +45,8 @@ abstract class AbstractSpreadsheetWriter implements Writer
         }
 
         if ($this->headers === null) {
-            $this->headers = array_keys($row);
+            // An integer key (a CSV read with useHeader: "0") is the text header "0", "1", …
+            $this->headers = array_map('strval', array_keys($row));
             $headerStyle = new Style();
             $this->writer->addRow($this->buildRow($this->headers, $headerStyle->setFontBold()));
         }

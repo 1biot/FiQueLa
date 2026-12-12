@@ -61,13 +61,14 @@ class CsvWriter implements Writer
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
      */
     public function write(array $row): void
     {
         $headers = $this->headers;
         if ($headers === null) {
-            $headers = array_keys($row);
+            // An integer key (a CSV read with useHeader: "0") is the header "0", "1", …
+            $headers = array_map('strval', array_keys($row));
             $this->headers = $headers;
             $this->writeRow($headers);
         }
