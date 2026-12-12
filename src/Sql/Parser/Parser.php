@@ -32,7 +32,7 @@ final class Parser
 
         $selectParser = new SelectClauseParser($expressionParser);
         $fromParser = new FromClauseParser();
-        $joinParser = new JoinClauseParser($fromParser, $conditionParser);
+        $joinParser = new JoinClauseParser($fromParser, $conditionGroupParser);
         $whereParser = new WhereClauseParser($conditionGroupParser);
         $havingParser = new HavingClauseParser($conditionGroupParser);
         $groupByParser = new GroupByClauseParser($expressionParser);

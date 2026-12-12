@@ -216,6 +216,15 @@ class QueryBuilderTest extends TestCase
         $this->assertSame('$0001', $rows[0]['code']);
     }
 
+    public function testFileWithoutPathTakesAFromAlias(): void
+    {
+        $query = SqlProvider::compile(sprintf('SELECT t.code FROM csv(%s) AS t LIMIT 1', $this->productsCsv()))
+            ->toQuery();
+
+        $this->assertStringContainsString('FROM csv(products-utf-8.csv).* AS t', (string) $query);
+        $this->assertSame([['t.code' => '$0001']], $this->fetchRows($query));
+    }
+
     public function testApplyToFromStarMatchesExplicitFileQuery(): void
     {
         $clauses = 'SELECT code, name FROM %s WHERE manufacturer = "Seiko" ORDER BY code DESC LIMIT 3';

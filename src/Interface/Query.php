@@ -13,6 +13,7 @@ use FQL\Exception;
 use FQL\Query\FileQuery;
 use FQL\Results;
 use FQL\Results\ResultsProvider;
+use FQL\Sql\Ast\Expression\ConditionGroupNode;
 
 /**
  * @phpstan-type InArrayList string[]|int[]|float[]|array<int|string>
@@ -544,7 +545,36 @@ interface Query extends \Stringable
     public function leftJoin(Query $query, string $alias = ''): Query;
     public function rightJoin(Query $query, string $alias = ''): Query;
     public function fullJoin(Query $query, string $alias = ''): Query;
-    public function on(string $leftKey, Operator $operator, string $rightKey): Query;
+
+    /**
+     * Adds a condition to the ON of the last join; several calls are joined by AND.
+     *
+     * Two keys and an operator compare two columns (or expressions) of the two sides,
+     * in either order:
+     * ```
+     * $query->from('products')->as('p')
+     *     ->join($pricelist, 'pr')->on('pr.productId', Operator::EQUAL, 'p.id');
+     * ```
+     *
+     * One string is a whole condition, written as in WHERE (any operator, AND/OR/XOR,
+     * parentheses, expressions, literals):
+     * ```
+     * $query->join($pricelist, 'pr')->on('p.id = pr.productId AND pr.currency = "CZK"');
+     * ```
+     *
+     * A column prefixed with the JOIN alias belongs to the joined table, one prefixed
+     * with the FROM alias or an earlier JOIN alias to the tables before it.
+     *
+     * @param string|ConditionGroupNode $leftKey the left key, or the whole condition
+     *     when it is the only argument
+     * @throws \FQL\Exception\JoinException without a join, or with arguments of
+     *     neither form
+     */
+    public function on(
+        string|ConditionGroupNode $leftKey,
+        ?Operator $operator = null,
+        ?string $rightKey = null
+    ): Query;
 
     /**
      * Add a conditional clause to the query.

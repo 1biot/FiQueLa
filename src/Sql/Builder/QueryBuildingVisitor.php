@@ -248,6 +248,11 @@ final class QueryBuildingVisitor
         return $this->at($from, function () use ($from): Interface\Query {
             $query = $this->resolveSource($from->source, fromContext: true);
             if ($from->alias !== null) {
+                // A file without a path inside it (`json(a.json) AS p`) opens with no
+                // FROM, so as() would alias a SELECT field; its FROM is the whole file.
+                if ($from->source instanceof FileQueryNode && $from->source->fileQuery->query === null) {
+                    $query->from(Interface\Query::FROM_ALL);
+                }
                 $query->as($from->alias);
             }
             return $query;
@@ -401,14 +406,8 @@ final class QueryBuildingVisitor
             JoinType::FULL => $query->fullJoin($joinSource, $join->alias),
         };
 
-        // JOIN ON condition: field op field-or-value
-        $condition = $join->on;
-        $leftField = $this->fieldString($condition->left);
-        $rightValue = $this->compiler->scalarRightValue($condition->right, $condition->operator);
-        if (is_array($rightValue) || $rightValue instanceof Enum\Type) {
-            throw new Exception\QueryLogicException('JOIN ON condition does not support IN/BETWEEN/IS');
-        }
-        $query->on($leftField, $condition->operator, (string) $rightValue);
+        // The whole ON condition, evaluated against the joined rows.
+        $query->on($join->on);
     }
 
     private function buildWhereGroup(ConditionGroupNode $node): Conditions\WhereConditionGroup

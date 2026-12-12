@@ -12,7 +12,7 @@ final class JoinClauseParser
 {
     public function __construct(
         private readonly FromClauseParser $fromClauseParser,
-        private readonly ConditionParser $conditionParser
+        private readonly ConditionGroupParser $conditionGroupParser
     ) {
     }
 
@@ -44,7 +44,12 @@ final class JoinClauseParser
         $aliasToken = $stream->expect(TokenType::IDENTIFIER, TokenType::IDENTIFIER_QUOTED);
 
         $stream->expect(TokenType::KEYWORD_ON);
-        $condition = $this->conditionParser->parse($stream);
+        // The ON condition is a whole group, as in WHERE: `a = b AND c > 1 OR (…)`.
+        // It ends where the next clause or JOIN starts.
+        $condition = $this->conditionGroupParser->parseGroup($stream, ClauseBoundary::isControlKeyword(...));
+        if ($condition->entries === []) {
+            throw ParseException::context($stream->peek(), 'JOIN ON condition');
+        }
 
         return new JoinClauseNode(
             $joinType,

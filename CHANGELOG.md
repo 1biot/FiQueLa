@@ -1,5 +1,97 @@
 # Changelog
 
+## [3.10.0]
+
+> JOIN ON takes a whole condition as WHERE does: the sides of `=` in either order, any
+> operator, AND/OR, literals and expressions, with keys compared as `=` and `==` compare
+> them. RIGHT and FULL JOIN return the rows they should, `SELECT *` returns the FROM
+> source once, and clashing aliases throw instead of giving wrong columns.
+
+### Added
+
+- **JOIN ON takes a whole condition, as WHERE does.** `ON pr.productId = p.id AND
+  pr.currency = 'CZK'`, `ON p.price > pr.limit`, `ON LOWER(c.code) = p.category`,
+  `ON p.id IN (pr.a, pr.b)`, parentheses, OR and XOR. It took a single `column = column` and
+  read every other condition wrongly without an error: another operator (`>`, `!=`) matched
+  only rows with equal keys, so nothing; a literal (`pr.currency = 'CZK'`) or an expression
+  (`pr.productId + 0`) was looked up as a column name, so nothing; `AND` was a parse error.
+  `JoinClauseNode::$on` is a `ConditionGroupNode` now (`withOn()` takes one); the lint rule
+  `mixed-and-or` covers ON as well. Every top-level `AND` part that compares an expression
+  of the joined table with one of the tables before it by `=` or `==` is looked up in the
+  hashmap (several such parts make one key); the rest is evaluated for each pair those
+  return. Without such a part every left row is compared with every right row, which EXPLAIN
+  notes (`…, every pair of rows compared`). New internal `Results\JoinCondition`.
+- **Fluent `on()` takes a whole condition, and adds to it.** `on('p.id = pr.productId AND
+  pr.currency = "CZK"')` parses the condition as in FQL; the three-argument form still
+  compares two columns (`on('id', Operator::EQUAL, 'user_id')`), now also an expression
+  (`on('LOWER(code)', …)`). A further `on()` joins the condition by AND instead of
+  replacing it. `Interface\Query::on()` is `on(string|ConditionGroupNode $leftKey,
+  ?Operator $operator = null, ?string $rightKey = null)`: the parameters keep their names,
+  so `on(leftKey: …, operator: …, rightKey: …)` still works; a whole condition takes no
+  other argument (`JoinException` otherwise).
+- **Lint rule `duplicate-alias` reports a JOIN alias used twice** – by FROM and a JOIN, or by
+  two JOINs; span: the second alias.
+
+### Changed
+
+- **`SELECT *` returns the FROM source once.** With a FROM alias the row held the source's
+  columns twice, nested under the alias and flat (`{"p": {"id": 1, …}, "id": 1, …,
+  "pr": {…}}`); now it is the flat columns followed by each joined row under its alias
+  (`{"id": 1, …, "pr": {…}}`), as without the alias. `p.name` and `p.*` still read through
+  the alias. The same holds for a query without SELECT.
+- **A column without a prefix in ON belongs to the table the comparison leaves for it.**
+  The tables are told apart by the alias a column starts with (the JOIN alias, or the FROM
+  alias and earlier JOIN aliases), once for the whole condition: a comparison means the
+  same in a key, under OR or in parentheses. An operand without a prefixed column belongs
+  to the other table than the other operand (`ON u.id = user_id` and `ON user_id = u.id`
+  both compare `users.id` with `orders.user_id`); with no prefix on either side, the first
+  belongs to the tables before the join and the second to the joined table, as before
+  (`ON id = user_id`). Any other column without a prefix (compared with a literal, or in an
+  operand mixing both tables) belongs to the tables before the join, as in WHERE. A
+  backticked path is one key, as in WHERE: `` `pr`.productId `` is the column `productId`
+  of `pr`, `` `pr.productId` `` a key with a dot (ON read them the other way round).
+- **NULL matches nothing in an `=` or `==` between the two tables**, wherever it stands in
+  ON: a value NULL, missing or an empty string (for `=` also the strings `null` and `NULL`,
+  which `=` reads as NULL), as in SQL. Every other comparison evaluates as in WHERE
+  (`ON p.k IS NULL AND pr.k IS NULL` matches).
+- **A join alias that clashes throws.** A JOIN alias used by FROM or by another JOIN
+  (`AliasException`), a JOIN alias that is a field of the rows it joins to
+  (`JoinException`, the right row overwrote the field) and a FROM alias that is a field of
+  the source (`AliasException`, the alias hid the field) silently gave wrong columns.
+- **A JOIN without ON throws `JoinException`** when the query runs (`JOIN AS pr has no ON
+  condition`); it returned no rows (INNER) or NULL columns (LEFT). EXPLAIN still shows
+  `[No Condition]`.
+- **The joined row, `SELECT *` and `SELECT alias.*` keep integer keys** (`array_merge()`
+  renumbered them: `{"5": "five"}` came out as `{"0": "five"}`).
+
+### Fixed
+
+- **The sides of ON had to be written in a fixed order.** `ON pr.productId = p.id` (the
+  joined table first) looked up `p.id` in the joined rows and matched nothing: INNER JOIN
+  returned no rows, LEFT JOIN NULL columns. The same for the fluent `on('pr.productId',
+  Operator::EQUAL, 'p.id')`, a second JOIN referring to an earlier one, and a JOIN of a CTE.
+- **RIGHT JOIN swapped the tables.** It put the right table's columns at the top of the row
+  and the left table under the JOIN alias, so `p.name` and `pr.price` were NULL in every
+  row. The left table now stays at the top and the right one under its alias; the right rows
+  no left row matched come after the others, with NULL columns of the left tables. The
+  joined table is the one kept in memory, as for the other joins.
+- **RIGHT and FULL JOIN dropped right rows whose key is NULL or missing.** They are returned
+  as unmatched rows now.
+- **Keys did not match as `=` and `==` compare them.** `=` coerces as in WHERE: `"1"`, `1`,
+  `1.0` and `"01"` match, and so do `true` and `2`, `false` and `"0"`, `"1."` and `1`, or
+  arrays with the keys in another order, which the hashmap kept apart; `==` compares types,
+  so the string `"NULL"` matches `"NULL"` (it was dropped as NULL) and `"1"` does not match
+  `1`. A key value that equals values of different kinds is compared one by one with the
+  rows it can match: `false` with those whose value is 0 or an empty array, and `true`, a
+  float beyond 2^53 or an array holding NULL or a boolean with every row of the other table.
+- **A row without a match got NULL only for the fields of the first row of the other
+  table.** JSON, XML and YAML rows can have different fields; an unmatched LEFT or FULL JOIN
+  row gets NULL for every field any right row has, an unmatched RIGHT or FULL JOIN row for
+  every field any left row has.
+- **`FROM json(a.json) AS p` threw** *Cannot use alias "p" without any selected field*: a
+  file without a path inside it set no FROM, so the alias went to SELECT. Its FROM is the
+  whole file now, as with `json(a.json).* AS p`.
+
 ## [3.9.0]
 
 > Sorted and joined results take a fraction of the memory: their rows wait serialized in a

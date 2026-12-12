@@ -270,10 +270,6 @@ class SourceAwareExceptionTest extends TestCase
                 'SELECT * FROM nope', false,
                 QueryLogicException::class, 'nope', null, [],
             ],
-            'unsupported JOIN condition' => [
-                "SELECT a.name FROM $products AS a JOIN $products AS b ON a.id IN (1, 2)", false,
-                QueryLogicException::class, "JOIN $products AS b ON a.id IN (1, 2)", null, [],
-            ],
             'missing FROM falls back to the statement' => [
                 'SELECT 1', false,
                 QueryLogicException::class, 'SELECT 1', null, [],
