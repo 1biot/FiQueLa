@@ -2,11 +2,11 @@
 
 ## [3.11.0]
 
-> Four fixes for queries that gave a wrong result without an error, or ran code they should
-> not: the function registry cache is loaded only from a file of the current user, a SELECT
-> alias in WHERE throws instead of matching nothing, `into()` writes columns with integer
-> keys, and an absolute path is taken as written next to a base path. Results that were
-> right before do not change.
+> Fixes for queries that gave a wrong result without an error, or ran code they should not:
+> the function registry cache is a JSON file that is never run, a SELECT alias in WHERE
+> throws instead of matching nothing, `into()` writes columns with integer keys and refuses
+> XML names that would merge, and a path next to a base path is resolved as the file system
+> resolves it, an absolute one included. Results that were right before do not change.
 
 ### Changed
 
@@ -21,14 +21,21 @@
   it in HAVING`). HAVING reads aliases, also without GROUP BY. A source column with the same
   name as an alias is read as before; a source without a fixed set of columns (JSON, XML, …)
   decides row by row, so the error comes from the first row without the field, when the
-  query runs, and a field with the value `null` counts. The same for the fluent
-  `where('b', …)`, expressions, lists and condition groups; the value of a fluent condition
-  (`where('brand', Operator::EQUAL, 'b')`) is not read as an alias. An output path alias
-  (`AS info.price`) is not affected: `WHERE info.price` stays the path of the source. The
-  query keeps WHERE as written; new internal `Conditions\SelectAliasCondition`.
+  query runs, and a field with the value `null` counts. The check is made when the name is
+  read, so a CASE branch that is not taken does not throw
+  (`WHERE CASE WHEN id = 1 THEN b ELSE "keep" END = "keep"` on a row without `b` takes
+  ELSE). The same for the fluent `where('b', …)`, expressions, lists and condition groups;
+  the value of a fluent condition (`where('brand', Operator::EQUAL, 'b')`) is not read as an
+  alias. Names are matched by the key of the row they read, with the rules of field access
+  and output paths: `` `b` `` is the alias `b`, in FQL and in the fluent ``where('`b`', …)``,
+  and `` `b.label` `` is the alias ``AS `b.label` ``. An output path alias (`AS info.price`)
+  is not affected: `WHERE info.price` stays the path of the source. The query keeps WHERE as
+  written; new internal `Conditions\SelectAliasCondition` (a fluent field),
+  `ExpressionCondition::withMissingFieldErrors()` and
+  `ExpressionEvaluator::withMissingFieldErrors()` (an expression).
 - **The function registry cache in the system temp directory moved to a private folder.**
   Without `FunctionRegistry::setCacheDir()` and with the library folder not writable, the
-  compiled map went to `sys_get_temp_dir()` itself (`/tmp`, shared by all users on Linux).
+  cache went to `sys_get_temp_dir()` itself (`/tmp`, shared by all users on Linux).
   It goes to `fiquela-<euid>` there now, created with permissions `0700`; an existing one is
   used only when it is a directory (not a symlink) of the current user that neither group
   nor others may write, otherwise the registry is built from the neon files every time.
@@ -41,16 +48,20 @@
 
 ### Fixed
 
-- **The function registry cache ran any file of its name.** The cache is PHP code loaded
+- **The function registry cache ran any file of its name.** The cache was PHP code loaded
   with `include`, and a file `fiquela-functions.compiled.php` newer than the neon sources
   was included without a check, so whoever could write to the cache folder (the shared temp
-  directory) ran code in the next process that bootstrapped the registry. A cache file is
-  now included only when it is a regular file (not a symlink) owned by the current user that
-  neither group nor others may write; any other file is ignored and the registry is built
-  from the neon files. Without `ext-posix` the owner is not checked, and on Windows only the
-  file type is. The cache is written to a temporary file in the same folder and renamed over
-  the old one, so no process includes a half-written file and a symlink in its place is
-  replaced instead of written through (it overwrote the file it pointed to).
+  directory) ran code in the next process that bootstrapped the registry. The cache is data
+  now: `fiquela-functions.cache.json`, read with `json_decode()` and used only when its
+  version, its source list and both maps (upper-cased names to class names) are what the
+  registry writes; anything else means a build from the neon files. The PHP file of 3.10.0
+  and older is never read and can be deleted. A cache file is read only when it is a regular
+  file (not a symlink) owned by the current user that neither group nor others may write,
+  and the file read is the file checked. Without `ext-posix` the owner is not checked, and
+  on Windows only the file type is. The cache is written to a temporary file in the same
+  folder and renamed over the old one, so no process reads a half-written file and a
+  symlink in its place is replaced instead of written through (it overwrote the file it
+  pointed to).
 - **`into()` dropped columns with integer keys.** It passed only string keys to the writer,
   so a CSV read with `useHeader: "0"` (keys 0, 1, …) was written as empty rows (`[[], [],
   …]`). Every column is written now, named by its key as text: JSON and NDJSON write objects
@@ -58,7 +69,10 @@
   cells in a spreadsheet), and a row with string and integer keys is written whole. The XML
   writer names the row's columns as elements instead of `<item>` list entries; a name that
   does not start with a letter or `_` gets the prefix `field_`, so the column `0` is
-  `<field_0>`. WHERE, ORDER BY and SELECT read such columns (`` WHERE `2` != "x" ``,
+  `<field_0>`. Two keys of one element that get the same XML name (`0` and `field_0`,
+  `a b` and `a_b`, attributes too) would read back as one field, so such a row throws
+  `InvalidArgumentException` naming both keys before any of it is written. WHERE, ORDER BY
+  and SELECT read such columns (`` WHERE `2` != "x" ``,
   `` ORDER BY `3` ``, `` SELECT `1`, `3` ``), now covered by tests.
 - **An absolute path was joined to the base path.** With a base path `/b`,
   `json(/b/products.json)` was looked up as `/b/b/products.json`: a source inside the base
@@ -69,7 +83,14 @@
   inside the base like a relative one (`PathOutsideBaseException` and `file-outside-base`
   otherwise); an absolute INTO target inside the base is written where it points. A path
   written through a symlink of the base, or the base given as one, resolves the same.
-  Relative paths, `../` and queries without a base path are unchanged.
+- **`..` after a symlink was removed as text.** With a base path, `..` was taken off the
+  path before it was resolved, so with `shortcut` a link to `current/products`,
+  `shortcut/../data.json` read `data.json` next to `shortcut` instead of
+  `current/data.json`. The file system resolves the path now, each `..` after the symlink
+  before it, for relative and absolute paths, and the result must lie inside the resolved
+  base. A file that does not exist yet (an INTO target) is the resolved path of its nearest
+  existing folder and the rest as written. Paths without a symlink before `..`, and
+  queries without a base path, are unchanged.
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.

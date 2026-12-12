@@ -69,6 +69,7 @@ final class ExpressionEvaluator
      *
      * @param array<string, array{string, string}> $errors column name as written in
      *        the expression => [the key of the row it reads, the message]
+     * @internal
      */
     public function withMissingFieldErrors(array $errors): self
     {
