@@ -2,6 +2,7 @@
 
 namespace FQL\Stream\Writers;
 
+use FQL\Exception\InvalidArgumentException;
 use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
 
@@ -22,7 +23,10 @@ use FQL\Query\FileQuery;
  * Names that are not valid XML names are rewritten: every character that may not
  * appear in a name (space, `:`, `/`, …) becomes `_` (diacritics stay), and `field_`
  * is prepended when the name does not start with a letter or `_`, so the column `0`
- * is `<field_0>`. Use aliases for exact names.
+ * is `<field_0>`. Use aliases for exact names. Two keys of one element that would get
+ * the same name (`0` and `field_0`, `a b` and `a_b`) would read back as one field, so
+ * such a row throws {@see InvalidArgumentException} before any of it is written; so do
+ * two attributes of one element.
  */
 class XmlWriter implements Writer
 {
@@ -42,6 +46,9 @@ class XmlWriter implements Writer
     private string $rootElement;
     private string $rowElement;
 
+    /** @var array<string, string> key => its XML name, for the keys seen so far */
+    private array $names = [];
+
     public function __construct(private readonly FileQuery $fileQuery)
     {
         $this->writer = new \XMLWriter();
@@ -60,6 +67,7 @@ class XmlWriter implements Writer
      */
     public function write(array $row): void
     {
+        $this->assertDistinctNames($row, true);
         $this->writeElement($this->rowElement, $row, true);
     }
 
@@ -137,6 +145,76 @@ class XmlWriter implements Writer
         $this->writer->endElement();
     }
 
+    /**
+     * Walks `$value` as {@see writeElement()} writes it and throws when two keys of one
+     * element are written under the same name.
+     *
+     * @param array<int|string, mixed> $value
+     * @param bool $row the value is a row: its keys are column names, even 0, 1, …
+     * @throws InvalidArgumentException
+     */
+    private function assertDistinctNames(array $value, bool $row): void
+    {
+        if (!$row && array_is_list($value)) {
+            // `<item>` elements, one per item.
+            $this->assertDistinctNamesInside($value);
+            return;
+        }
+
+        $attributes = $value[self::ATTRIBUTES_KEY] ?? null;
+        if (is_array($attributes) && $attributes !== [] && !array_is_list($attributes)) {
+            $this->assertDistinctKeys($attributes, 'the attribute %s');
+            unset($value[self::ATTRIBUTES_KEY]);
+            if (array_keys($value) === [self::VALUE_KEY] && !is_array($value[self::VALUE_KEY])) {
+                return;
+            }
+        }
+
+        $this->assertDistinctKeys($value, '<%s>');
+        foreach ($value as $child) {
+            if (is_array($child)) {
+                // A list repeats one element per item.
+                array_is_list($child) ? $this->assertDistinctNamesInside($child) : $this->assertDistinctNames($child, false);
+            }
+        }
+    }
+
+    /**
+     * @param list<mixed> $items
+     */
+    private function assertDistinctNamesInside(array $items): void
+    {
+        foreach ($items as $item) {
+            if (is_array($item)) {
+                $this->assertDistinctNames($item, false);
+            }
+        }
+    }
+
+    /**
+     * @param array<int|string, mixed> $values
+     * @param string $place how the name is written, `%s` for the name
+     * @throws InvalidArgumentException
+     */
+    private function assertDistinctKeys(array $values, string $place): void
+    {
+        $seen = [];
+        foreach (array_keys($values) as $key) {
+            $key = (string) $key;
+            $name = $this->sanitizeElementName($key);
+            if (isset($seen[$name])) {
+                throw new InvalidArgumentException(sprintf(
+                    'Cannot write XML: the keys "%s" and "%s" are both written as %s, and reading the file '
+                        . 'back would merge them into one field; give one of them a different alias',
+                    $seen[$name],
+                    $key,
+                    sprintf($place, $name)
+                ));
+            }
+            $seen[$name] = $key;
+        }
+    }
+
     private function writeText(mixed $value): void
     {
         $this->writer->text($this->scalarText($value));
@@ -179,6 +257,10 @@ class XmlWriter implements Writer
      */
     private function sanitizeElementName(string $name): string
     {
+        if (isset($this->names[$name])) {
+            return $this->names[$name];
+        }
+
         $sanitized = preg_replace('/[^' . self::NAME_CHAR . ']/u', '_', $name)
             // Not valid UTF-8: fall back to ASCII, byte by byte.
             ?? preg_replace('/[^A-Za-z0-9_.\-]/', '_', $name)
@@ -188,6 +270,10 @@ class XmlWriter implements Writer
             $sanitized = 'field_' . $sanitized;
         }
 
+        // Every row repeats the same keys; bounded for keys that never repeat.
+        if (count($this->names) < 1024) {
+            $this->names[$name] = $sanitized;
+        }
         return $sanitized;
     }
 }

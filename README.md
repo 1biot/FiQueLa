@@ -297,7 +297,9 @@ Supported output formats: **CSV**, **JSON**, **NDJSON**, **XML**, **XLSX**, **OD
 Columns with integer keys, as a CSV read with `useHeader: "0"` has them, are named by the key as text: JSON and
 NDJSON write objects with the keys `"0"`, `"1"`, …, CSV, XLSX and ODS the header `0,1,…`. An XML name cannot start
 with a digit, so the column `0` is the element `<field_0>`; the writer prepends `field_` to every name that does not
-start with a letter or `_`.
+start with a letter or `_`, and writes other characters that may not be in a name as `_`. Two columns that would get
+the same element name (`0` next to `field_0`, `a b` next to `a_b`) would read back as one field, so such a row
+throws `InvalidArgumentException` before any of it is written: give one of them a different alias.
 
 ### Functions
 

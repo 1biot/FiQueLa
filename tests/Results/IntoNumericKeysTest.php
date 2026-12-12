@@ -151,6 +151,15 @@ class IntoNumericKeysTest extends TestCase
         $this->assertSame('v', (string) $xml->row[0]->field_5->k);
     }
 
+    public function testXmlRefusesAColumnNamedAsTheRewrittenIntegerKey(): void
+    {
+        // The column 0 is <field_0>, so the column field_0 next to it would merge with it.
+        $results = new InMemory([[0 => 'x', 'field_0' => 'y']]);
+        $this->expectException(\FQL\Exception\InvalidArgumentException::class);
+        $this->expectExceptionMessage('the keys "0" and "field_0" are both written as <field_0>');
+        $results->into(sprintf('xml(%s)', $this->basePath . '/collide.xml'));
+    }
+
     public function testListValueInsideARowStaysAList(): void
     {
         $results = new InMemory([['id' => 1, 'tags' => ['a', 'b']]]);

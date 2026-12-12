@@ -2,6 +2,7 @@
 
 namespace Stream;
 
+use FQL\Exception\InvalidArgumentException;
 use FQL\Query\FileQuery;
 use FQL\Query\Provider;
 use FQL\Stream\Writers\XmlWriter;
@@ -138,6 +139,68 @@ class XmlWriterTest extends TestCase
         );
 
         $this->assertSame([['name' => 'Towel', 'codes' => ['1', '2']]], $rows);
+    }
+
+    /**
+     * @return array<string, array{list<array<int|string, mixed>>, string}>
+     */
+    public static function collidingRows(): array
+    {
+        return [
+            'column 0 and field_0' => [[[0 => 'a', 'field_0' => 'b']], '"0" and "field_0" are both written as <field_0>'],
+            'space and underscore' => [[['a b' => 1, 'a_b' => 2]], '"a b" and "a_b" are both written as <a_b>'],
+            'nested element' => [
+                [['id' => 1, 'info' => ['x:y' => 1, 'x_y' => 2]]],
+                '"x:y" and "x_y" are both written as <x_y>',
+            ],
+            'inside a list' => [
+                [['VARIANT' => [['code' => 1], ['1code' => 1, 'field_1code' => 2]]]],
+                '"1code" and "field_1code" are both written as <field_1code>',
+            ],
+            'attributes' => [
+                [['price' => ['@attributes' => ['cur ency' => 'a', 'cur_ency' => 'b'], 'value' => 1]]],
+                '"cur ency" and "cur_ency" are both written as the attribute cur_ency',
+            ],
+            'second row' => [[['ok' => 1], [7 => 'a', 'field_7' => 'b']], '"7" and "field_7" are both written as <field_7>'],
+        ];
+    }
+
+    /**
+     * @param list<array<int|string, mixed>> $rows
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('collidingRows')]
+    public function testKeysWrittenUnderTheSameNameThrowBeforeTheRowIsWritten(array $rows, string $message): void
+    {
+        $writer = new XmlWriter(new FileQuery(sprintf('xml(%s).SHOP.ITEM', $this->target)));
+        $written = 0;
+        try {
+            foreach ($rows as $row) {
+                $writer->write($row);
+                $written++;
+            }
+            $this->fail('Expected InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString($message, $e->getMessage());
+            $this->assertStringContainsString('give one of them a different alias', $e->getMessage());
+        }
+        $writer->close();
+
+        // The rows before were written whole, nothing of the row that throws.
+        $this->assertSame(count($rows) - 1, $written);
+        $xml = simplexml_load_file($this->target);
+        $this->assertNotFalse($xml);
+        $this->assertCount($written, $xml->ITEM);
+    }
+
+    public function testDistinctNamesAndRepeatedListElementsAreWritten(): void
+    {
+        $xml = $this->write([[0 => 'a', 'name' => 'x', 'tag' => ['p', 'q'], 'matrix' => [[1], [2]]]]);
+
+        $this->assertSame(
+            '<ITEM><field_0>a</field_0><name>x</name><tag>p</tag><tag>q</tag>'
+            . '<matrix><item>1</item></matrix><matrix><item>2</item></matrix></ITEM>',
+            $xml
+        );
     }
 
     /**
