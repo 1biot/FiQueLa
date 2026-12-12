@@ -43,7 +43,7 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     private function cacheFile(): string
     {
-        return $this->tmpDir . '/fiquela-functions.compiled.php';
+        return $this->tmpDir . '/fiquela-functions.cache.json';
     }
 
     public function testRegisterInBootstrapWorksInEveryProcess(): void
@@ -99,13 +99,14 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     public function testCacheWithRuntimeRegistrationFromOlderVersionIsRebuilt(): void
     {
-        // A 3.4.0 cache: no version key and a user function in the map.
+        // A cache as 3.4.0 wrote it: no version key and a user function in the map.
         FunctionRegistry::getScalar('LOWER');
-        $payload = include $this->cacheFile();
+        $payload = json_decode((string) file_get_contents($this->cacheFile()), true);
         $this->assertIsArray($payload);
         unset($payload['version']);
         $payload['scalar']['BOOTSTRAP_SLUG'] = BootstrapTestSlug::class;
-        file_put_contents($this->cacheFile(), "<?php\n\nreturn " . var_export($payload, true) . ";\n");
+        file_put_contents($this->cacheFile(), json_encode($payload));
+        touch($this->cacheFile(), time() + 3600);
 
         $this->newProcess();
         FunctionRegistry::register(BootstrapTestSlug::class);

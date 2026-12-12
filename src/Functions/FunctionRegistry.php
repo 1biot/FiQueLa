@@ -11,7 +11,7 @@ use Nette\Neon\Neon;
  * Global static registry of FQL functions (scalar + aggregate).
  *
  * Loads the built-in list from `src/Functions/functions.neon` on first use,
- * optionally caches the resolved `name → class-string` map into a PHP file
+ * optionally caches the resolved `name → class-string` map into a JSON file
  * for fast subsequent bootstraps. Users may register/unregister/override
  * functions at runtime and load additional neon configs.
  *
@@ -33,12 +33,16 @@ use Nette\Neon\Neon;
  *     owner of a file cannot be checked.
  *  4. no cache — parse neon every bootstrap
  *
- * The cache is PHP code loaded with `include`, so a cache file is loaded only
+ * The cache is data, never code: `fiquela-functions.cache.json` holds the
+ * version, the source list and the two maps, and is read with `json_decode()`.
+ * It is used only when its version and sources match and both maps are maps of
+ * upper-cased names to class names; anything else, a file of the PHP format
+ * of 3.10.0 and older (`fiquela-functions.compiled.php`, never read) included,
+ * means the registry is built from the neon sources. A cache file is read only
  * when it is a regular file (not a symlink) owned by the current user that
- * neither group nor others may write; any other file is ignored and the
- * registry is built from the neon sources. Without `ext-posix` the owner is
- * not checked, and on Windows only the file type is. The cache is written to
- * a temporary file in the same folder and renamed over the old one, so no
+ * neither group nor others may write. Without `ext-posix` the owner is not
+ * checked, and on Windows only the file type is. The cache is written to a
+ * temporary file in the same folder and renamed over the old one, so no
  * process reads a half-written file and a symlink in its place is replaced,
  * not written through.
  *
@@ -53,14 +57,21 @@ use Nette\Neon\Neon;
  */
 final class FunctionRegistry
 {
-    private const CACHE_FILENAME = 'fiquela-functions.compiled.php';
+    private const CACHE_FILENAME = 'fiquela-functions.cache.json';
 
     /**
      * Bumped when the cache content changes meaning. Version 2: the cache no
-     * longer contains runtime registrations; files written before (without
-     * the version) may hold user classes and are rebuilt.
+     * longer contains runtime registrations. Version 3: JSON instead of PHP
+     * code, in a file of another name.
      */
-    private const CACHE_VERSION = 2;
+    private const CACHE_VERSION = 3;
+
+    /** A larger file is not a cache this registry wrote. */
+    private const CACHE_MAX_BYTES = 1048576;
+
+    /** A class name as PHP writes it, without the leading backslash. */
+    private const CLASS_NAME_PATTERN =
+        '/^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*$/';
 
     /** @var array<string, class-string<ScalarFunction>>|null */
     private static ?array $scalar = null;
@@ -443,26 +454,61 @@ final class FunctionRegistry
     }
 
     /**
-     * Whether a cache file may be loaded with `include`: a regular file, not
-     * a symlink, owned by the current user, that neither group nor others may
-     * write. Without `ext-posix` the owner cannot be checked; on Windows the
-     * permission bits do not say who may write either, so only the type is.
+     * The `lstat()` of a cache file that may be read, or `null`: a regular
+     * file, not a symlink, owned by the current user, that neither group nor
+     * others may write. Without `ext-posix` the owner cannot be checked; on
+     * Windows the permission bits do not say who may write either, so only the
+     * type is.
+     *
+     * @return array<int|string, int>|null
      */
-    private static function isTrustedCacheFile(string $cacheFile): bool
+    private static function trustedCacheStat(string $cacheFile): ?array
     {
         clearstatcache(true, $cacheFile);
         $stat = @lstat($cacheFile);
         if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
-            return false;
+            return null;
         }
         if (PHP_OS_FAMILY === 'Windows') {
-            return true;
+            return $stat;
         }
         if (($stat['mode'] & 0022) !== 0) {
-            return false;
+            return null;
         }
         $uid = self::effectiveUid();
-        return $uid === null || $stat['uid'] === $uid;
+        return $uid === null || $stat['uid'] === $uid ? $stat : null;
+    }
+
+    /**
+     * The content of a trusted cache file ({@see trustedCacheStat()}), or
+     * `null`. The file read is the file checked: when the name is replaced
+     * between the check and `fopen()`, the opened file is another one and is
+     * not read.
+     */
+    private static function readCacheFile(string $cacheFile): ?string
+    {
+        $checked = self::trustedCacheStat($cacheFile);
+        if ($checked === null) {
+            return null;
+        }
+        $handle = @fopen($cacheFile, 'rb');
+        if ($handle === false) {
+            return null;
+        }
+        try {
+            $opened = fstat($handle);
+            if (
+                $opened === false
+                || (PHP_OS_FAMILY !== 'Windows'
+                    && ($opened['dev'] !== $checked['dev'] || $opened['ino'] !== $checked['ino']))
+            ) {
+                return null;
+            }
+            $content = stream_get_contents($handle, self::CACHE_MAX_BYTES + 1);
+        } finally {
+            fclose($handle);
+        }
+        return is_string($content) && strlen($content) <= self::CACHE_MAX_BYTES ? $content : null;
     }
 
     /**
@@ -490,32 +536,68 @@ final class FunctionRegistry
     }
 
     /**
+     * The maps of a cache file, or `null` when it is not trusted, not JSON, of
+     * another version or source list, or its maps are not maps of upper-cased
+     * names to class names. The classes are not loaded here; they are when a
+     * function is called, as after a bootstrap from the neon sources.
+     *
      * @return array{scalar: array<string, class-string<ScalarFunction>>,
-     *               aggregate: array<string, class-string<AggregateFunction>>,
-     *               sources: string[], version: int}|null
+     *               aggregate: array<string, class-string<AggregateFunction>>}|null
      */
     private static function loadCache(string $cacheFile): ?array
     {
-        if (!self::isTrustedCacheFile($cacheFile)) {
+        $content = self::readCacheFile($cacheFile);
+        if ($content === null) {
             return null;
         }
-        /** @var mixed $payload */
-        $payload = @include $cacheFile;
-        if (!is_array($payload) || !isset($payload['scalar'], $payload['aggregate'])) {
+        try {
+            /** @var mixed $payload */
+            $payload = json_decode($content, true, 4, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
             return null;
         }
-        if (($payload['version'] ?? null) !== self::CACHE_VERSION) {
+        if (!is_array($payload) || ($payload['version'] ?? null) !== self::CACHE_VERSION) {
             return null;
         }
-        // Verify cached source list still matches what we expect; if user
-        // loaded additional configs since the cache was written, fall back
-        // to full rebuild.
-        $cachedSources = $payload['sources'] ?? [];
-        if (!is_array($cachedSources) || $cachedSources !== self::allSources()) {
+        // The source list includes the loadConfig() files: a cache written
+        // for another list is rebuilt.
+        if (($payload['sources'] ?? null) !== self::allSources()) {
             return null;
         }
-        /** @var array{scalar: array<string, class-string<ScalarFunction>>, aggregate: array<string, class-string<AggregateFunction>>, sources: string[], version: int} $payload */
-        return $payload;
+        $scalar = self::cachedMap($payload['scalar'] ?? null);
+        $aggregate = self::cachedMap($payload['aggregate'] ?? null);
+        if ($scalar === null || $aggregate === null || array_intersect_key($scalar, $aggregate) !== []) {
+            return null;
+        }
+        /** @var array<string, class-string<ScalarFunction>> $scalar */
+        /** @var array<string, class-string<AggregateFunction>> $aggregate */
+        return ['scalar' => $scalar, 'aggregate' => $aggregate];
+    }
+
+    /**
+     * A map of the cache as the registry holds it, or `null`: every key an
+     * upper-cased name, every value a class name.
+     *
+     * @return array<string, string>|null
+     */
+    private static function cachedMap(mixed $map): ?array
+    {
+        if (!is_array($map)) {
+            return null;
+        }
+        foreach ($map as $name => $class) {
+            if (
+                !is_string($name)
+                || $name === ''
+                || $name !== strtoupper($name)
+                || !is_string($class)
+                || preg_match(self::CLASS_NAME_PATTERN, $class) !== 1
+            ) {
+                return null;
+            }
+        }
+        /** @var array<string, string> $map */
+        return $map;
     }
 
     /**
@@ -523,9 +605,10 @@ final class FunctionRegistry
      * the bootstrap, before any runtime register / override / unregister.
      *
      * The content goes to a new temporary file in the same folder, which is
-     * then renamed over the cache file: a process that includes the cache
-     * reads either the old file or the whole new one, and a symlink in its
-     * place is replaced instead of written through.
+     * then renamed over the cache file: a process that reads the cache reads
+     * either the old file or the whole new one, and a symlink in its place is
+     * replaced instead of written through. Nothing is written when the
+     * content cannot be JSON (a source path that is not UTF-8).
      */
     private static function writeCache(string $path): void
     {
@@ -539,7 +622,11 @@ final class FunctionRegistry
             'aggregate' => self::$aggregate,
             'sources' => self::allSources(),
         ];
-        $content = "<?php\n\nreturn " . var_export($payload, true) . ";\n";
+        try {
+            $content = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT) . "\n";
+        } catch (\JsonException) {
+            return;
+        }
 
         $tmpPath = sprintf('%s.%s.tmp', $path, bin2hex(random_bytes(8)));
         // Mode "x" creates the file and fails when anything (a symlink too)

@@ -57,7 +57,7 @@ class FunctionRegistryEdgeTest extends TestCase
     public function testCacheFileIsCreated(): void
     {
         FunctionRegistry::getScalar('LOWER');
-        $cacheFile = $this->tmpDir . '/fiquela-functions.compiled.php';
+        $cacheFile = $this->tmpDir . '/fiquela-functions.cache.json';
         $this->assertFileExists($cacheFile);
     }
 
@@ -66,11 +66,12 @@ class FunctionRegistryEdgeTest extends TestCase
         // Write an obviously-fake cache file that claims it covers a
         // different source list — registry must detect the mismatch and
         // rebuild instead of trusting the stale file.
-        $cacheFile = $this->tmpDir . '/fiquela-functions.compiled.php';
+        $cacheFile = $this->tmpDir . '/fiquela-functions.cache.json';
         file_put_contents(
             $cacheFile,
-            "<?php return ['scalar' => [], 'aggregate' => [], 'sources' => ['/some/other/path.neon']];"
+            '{"version": 3, "scalar": {}, "aggregate": {}, "sources": ["/some/other/path.neon"]}'
         );
+        touch($cacheFile, time() + 3600);
         FunctionRegistry::reset();
         FunctionRegistry::setCacheDir($this->tmpDir);
 
