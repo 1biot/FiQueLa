@@ -113,6 +113,7 @@ class Stream extends ResultsProvider implements Aggregable
     ) {
         $this->validateJoinAliases();
         $this->groupByExpressions = $this->resolveGroupByAliases();
+        $this->whereEvaluated = $this->guardWhereAliases();
         [$this->hiddenAggregates, $this->hiddenAggregateAliases] = $this->collectHiddenAggregates();
         $this->hiddenKeys = array_keys($this->hiddenAggregates + $this->hiddenAggregateAliases);
         $this->validateDistinctOrderings();
@@ -142,6 +143,9 @@ class Stream extends ResultsProvider implements Aggregable
 
     /** @var array<int, \FQL\Sql\Ast\Expression\ExpressionNode> GROUP BY with SELECT aliases resolved */
     private readonly array $groupByExpressions;
+
+    /** WHERE as it is evaluated: conditions naming a SELECT alias are guarded ({@see guardWhereAliases()}) */
+    private readonly \FQL\Conditions\GroupCondition $whereEvaluated;
 
     private string $collectorPrefix = '';
 
@@ -1019,7 +1023,7 @@ class Stream extends ResultsProvider implements Aggregable
      */
     private function evaluateConditions(string $context, array $item): bool
     {
-        $evaluateGroup = $context === Condition::WHERE ? $this->where : $this->havings;
+        $evaluateGroup = $context === Condition::WHERE ? $this->whereEvaluated : $this->havings;
         return $evaluateGroup->evaluate($item, $context === Condition::WHERE);
     }
 
@@ -2123,6 +2127,192 @@ class Stream extends ResultsProvider implements Aggregable
             $resolved[] = $selected['expression'] ?? $field;
         }
         return $resolved;
+    }
+
+    /**
+     * WHERE as it is evaluated on each input row. WHERE runs before SELECT, so it cannot
+     * read a SELECT alias, as in SQL: a bare name in WHERE that is a SELECT alias reads
+     * the field of the row with that name, as any column, and throws
+     * {@see Exception\QueryLogicException} for a row without such a field. It read null
+     * there, so `SELECT LOWER(brand) AS b … WHERE b = "lelit"` silently returned no
+     * rows. A source column with the same name keeps being read; a source without a
+     * fixed set of columns (JSON, XML, …) decides row by row, and a field with the value
+     * null counts. Only an alias that is a plain key counts: `AS info.price` is an output
+     * path, and `WHERE info.price` stays the path of the source. The query keeps WHERE
+     * as written.
+     */
+    private function guardWhereAliases(): \FQL\Conditions\GroupCondition
+    {
+        if (count($this->where) === 0) {
+            return $this->where;
+        }
+        $aliases = $this->whereAliases();
+        if ($aliases === [] || !$this->namesAlias($this->where, $aliases)) {
+            return $this->where;
+        }
+
+        $guarded = new \FQL\Conditions\WhereConditionGroup();
+        $this->addGuardedConditions($this->where, $guarded, $aliases);
+        return $guarded;
+    }
+
+    /**
+     * The SELECT aliases WHERE cannot read, by name: plain keys only (no output path,
+     * no `*`).
+     *
+     * @return array<string, SelectedField>
+     */
+    private function whereAliases(): array
+    {
+        $aliases = [];
+        foreach ($this->selectedFields as $finalField => $fieldData) {
+            $name = $this->outputName((string) $finalField);
+            if (
+                $fieldData['alias']
+                && $name !== ''
+                && strpbrk($name, '.`[]*') === false
+                && !str_ends_with($fieldData['originField'], '.*')
+            ) {
+                $aliases[$name] = $fieldData;
+            }
+        }
+        return $aliases;
+    }
+
+    /**
+     * The error for a row without a field named as the alias, with what to write
+     * instead: the alias's expression, or HAVING for the alias of an aggregate.
+     *
+     * @param SelectedField $fieldData
+     */
+    private function whereAliasError(string $name, array $fieldData): string
+    {
+        $expression = $fieldData['expression'];
+        if (
+            $fieldData['aggregate'] !== null
+            || ($expression !== null && \FQL\Sql\Runtime\AggregateCall::findIn($expression) !== [])
+        ) {
+            return sprintf(
+                'WHERE cannot use "%s": it is the alias of an aggregate function, which is computed '
+                    . 'after WHERE; filter by it in HAVING',
+                $name
+            );
+        }
+        return sprintf(
+            'WHERE cannot use "%s": it is a SELECT alias, and WHERE runs before SELECT; '
+                . 'repeat its expression in WHERE, or filter by the alias in HAVING',
+            $name
+        );
+    }
+
+    /**
+     * @param array<string, SelectedField> $aliases
+     */
+    private function namesAlias(\FQL\Conditions\GroupCondition $group, array $aliases): bool
+    {
+        foreach ($group->getConditions() as $envelope) {
+            $condition = $envelope->condition;
+            $names = $condition instanceof \FQL\Conditions\GroupCondition
+                ? $this->namesAlias($condition, $aliases)
+                : $this->aliasNames($condition, $aliases) !== [];
+            if ($names) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Copies the conditions of `$from` into `$to`, each condition that names an alias
+     * wrapped in a {@see \FQL\Conditions\SelectAliasCondition}.
+     *
+     * @param array<string, SelectedField> $aliases
+     */
+    private function addGuardedConditions(
+        \FQL\Conditions\GroupCondition $from,
+        \FQL\Conditions\GroupCondition $to,
+        array $aliases
+    ): void {
+        foreach ($from->getConditions() as $envelope) {
+            $condition = $envelope->condition;
+            if ($condition instanceof \FQL\Conditions\GroupCondition) {
+                $group = new \FQL\Conditions\GroupCondition($condition->logicalOperator, $to);
+                $this->addGuardedConditions($condition, $group, $aliases);
+                $condition = $group;
+            } elseif (($names = $this->aliasNames($condition, $aliases)) !== []) {
+                $errors = [];
+                foreach ($names as $name) {
+                    $errors[$name] = $this->whereAliasError($name, $aliases[$name]);
+                }
+                $condition = new \FQL\Conditions\SelectAliasCondition($condition, $errors);
+            }
+            $to->addCondition($envelope->logicalOperator, $condition);
+        }
+    }
+
+    /**
+     * The aliases a single condition names as a column. The value of a fluent
+     * condition (`where('brand', Operator::EQUAL, 'b')`) is not one: a name the row
+     * does not have is the literal there.
+     *
+     * @param array<string, SelectedField> $aliases
+     * @return list<string>
+     */
+    private function aliasNames(Condition $condition, array $aliases): array
+    {
+        if ($condition instanceof \FQL\Conditions\SimpleCondition) {
+            $columns = [$condition->field];
+        } elseif ($condition instanceof \FQL\Conditions\ExpressionCondition) {
+            $columns = $this->columnNames([$condition->left, $condition->right]);
+        } else {
+            return [];
+        }
+        return array_values(array_unique(array_filter(
+            $columns,
+            static fn (string $column): bool => isset($aliases[$column])
+        )));
+    }
+
+    /**
+     * The column names an expression reads, a subquery's own excluded. A name in
+     * quotes is a literal, not a column.
+     *
+     * @return list<string>
+     */
+    private function columnNames(mixed $value): array
+    {
+        $names = [];
+        $this->collectColumnNames($value, $names);
+        return $names;
+    }
+
+    /**
+     * @param list<string> $names
+     */
+    private function collectColumnNames(mixed $value, array &$names): void
+    {
+        if (is_array($value)) {
+            foreach ($value as $item) {
+                $this->collectColumnNames($item, $names);
+            }
+            return;
+        }
+        // Only AST nodes (CASE branches and condition groups included), not enums or values.
+        if (!is_object($value) || !str_starts_with($value::class, 'FQL\\Sql\\Ast\\')) {
+            return;
+        }
+        if ($value instanceof \FQL\Sql\Ast\Expression\ColumnReferenceNode) {
+            if (!$this->isQuoted($value->name)) {
+                $names[] = $value->name;
+            }
+            return;
+        }
+        if ($value instanceof \FQL\Sql\Ast\Expression\SubQueryNode) {
+            return;
+        }
+        foreach (get_object_vars($value) as $child) {
+            $this->collectColumnNames($child, $names);
+        }
     }
 
     private function hasPhase(string $phase): bool

@@ -218,7 +218,17 @@ FROM csv(items.csv).*
 GROUP BY brand
 HAVING COUNT(*) > 1
 ORDER BY MAX(price) DESC
+
+-- a SELECT alias in HAVING, also without GROUP BY
+SELECT id, LOWER(brand) AS b
+FROM csv(items.csv).*
+HAVING b != "unknown"
 ```
+
+`WHERE` runs before `SELECT`, so it cannot read a SELECT alias, as in SQL: a condition on an alias throws
+`QueryLogicException`. Repeat the alias's expression in `WHERE` (`WHERE LOWER(brand) != "unknown"`), or filter by
+the alias in `HAVING`. A source column with the same name as an alias is read as any column; in a source without a
+fixed set of columns (JSON, XML, …) a row without that field throws.
 
 FQL joins the conditions of a group from left to right: `a OR b AND c` means `(a OR b) AND c`, not `a OR (b AND c)` as in SQL. Use parentheses when you mix `AND` and `OR`; the linter warns about it (`mixed-and-or`).
 
