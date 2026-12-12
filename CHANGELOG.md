@@ -1,5 +1,79 @@
 # Changelog
 
+## [3.11.0]
+
+> Four fixes for queries that gave a wrong result without an error, or ran code they should
+> not: the function registry cache is loaded only from a file of the current user, a SELECT
+> alias in WHERE throws instead of matching nothing, `into()` writes columns with integer
+> keys, and an absolute path is taken as written next to a base path. Results that were
+> right before do not change.
+
+### Changed
+
+- **A SELECT alias in WHERE throws `QueryLogicException`.** WHERE runs before SELECT, so it
+  cannot read a SELECT alias, as in SQL; a bare name in WHERE that was an alias read null,
+  so `SELECT id, LOWER(brand) AS b … WHERE b = "lelit"` silently returned no rows, and
+  `COUNT(*) AS cnt … WHERE cnt > 1` too. Such a name still reads the field of the row with
+  that name, as any column, and a row without the field throws now: `WHERE cannot use "b":
+  it is a SELECT alias, and WHERE runs before SELECT; repeat its expression in WHERE, or
+  filter by the alias in HAVING` (for the alias of an aggregate, or of an expression holding
+  one: `… it is the alias of an aggregate function, which is computed after WHERE; filter by
+  it in HAVING`). HAVING reads aliases, also without GROUP BY. A source column with the same
+  name as an alias is read as before; a source without a fixed set of columns (JSON, XML, …)
+  decides row by row, so the error comes from the first row without the field, when the
+  query runs, and a field with the value `null` counts. The same for the fluent
+  `where('b', …)`, expressions, lists and condition groups; the value of a fluent condition
+  (`where('brand', Operator::EQUAL, 'b')`) is not read as an alias. An output path alias
+  (`AS info.price`) is not affected: `WHERE info.price` stays the path of the source. The
+  query keeps WHERE as written; new internal `Conditions\SelectAliasCondition`.
+- **The function registry cache in the system temp directory moved to a private folder.**
+  Without `FunctionRegistry::setCacheDir()` and with the library folder not writable, the
+  compiled map went to `sys_get_temp_dir()` itself (`/tmp`, shared by all users on Linux).
+  It goes to `fiquela-<euid>` there now, created with permissions `0700`; an existing one is
+  used only when it is a directory (not a symlink) of the current user that neither group
+  nor others may write, otherwise the registry is built from the neon files every time.
+  The folder needs `ext-posix` (`posix_geteuid()`, now in `suggest`) and is skipped on
+  Windows. A cache folder must be writable itself now: a writable cache file in a read-only
+  folder is no longer used.
+- **`Interface\Writer::write()` takes `array<int|string, mixed>`** (it was documented as
+  `array<string, mixed>`): every writer names a column with an integer key by the key as
+  text.
+
+### Fixed
+
+- **The function registry cache ran any file of its name.** The cache is PHP code loaded
+  with `include`, and a file `fiquela-functions.compiled.php` newer than the neon sources
+  was included without a check, so whoever could write to the cache folder (the shared temp
+  directory) ran code in the next process that bootstrapped the registry. A cache file is
+  now included only when it is a regular file (not a symlink) owned by the current user that
+  neither group nor others may write; any other file is ignored and the registry is built
+  from the neon files. Without `ext-posix` the owner is not checked, and on Windows only the
+  file type is. The cache is written to a temporary file in the same folder and renamed over
+  the old one, so no process includes a half-written file and a symlink in its place is
+  replaced instead of written through (it overwrote the file it pointed to).
+- **`into()` dropped columns with integer keys.** It passed only string keys to the writer,
+  so a CSV read with `useHeader: "0"` (keys 0, 1, …) was written as empty rows (`[[], [],
+  …]`). Every column is written now, named by its key as text: JSON and NDJSON write objects
+  with the keys `"0"`, `"1"`, … (not arrays), CSV, XLSX and ODS the header `0,1,…` (text
+  cells in a spreadsheet), and a row with string and integer keys is written whole. The XML
+  writer names the row's columns as elements instead of `<item>` list entries; a name that
+  does not start with a letter or `_` gets the prefix `field_`, so the column `0` is
+  `<field_0>`. WHERE, ORDER BY and SELECT read such columns (`` WHERE `2` != "x" ``,
+  `` ORDER BY `3` ``, `` SELECT `1`, `3` ``), now covered by tests.
+- **An absolute path was joined to the base path.** With a base path `/b`,
+  `json(/b/products.json)` was looked up as `/b/b/products.json`: a source inside the base
+  threw `PathNotFoundException`, one outside it was reported as missing instead of outside,
+  lint reported `file-not-found` for both and `file-outside-base` never, and
+  `INTO csv(/elsewhere/out.csv)` was written to `/b/elsewhere/out.csv` without an error,
+  creating the folders on the way. An absolute path is taken as written now and must lie
+  inside the base like a relative one (`PathOutsideBaseException` and `file-outside-base`
+  otherwise); an absolute INTO target inside the base is written where it points. A path
+  written through a symlink of the base, or the base given as one, resolves the same.
+  Relative paths, `../` and queries without a base path are unchanged.
+- **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
+  `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
+  drive letter upper-cased.
+
 ## [3.10.0]
 
 > JOIN ON takes a whole condition as WHERE does: the sides of `=` in either order, any
