@@ -3,6 +3,8 @@
 namespace Utils;
 
 use FQL\Exception\InvalidFormatException;
+use FQL\Exception\PathNotFoundException;
+use FQL\Exception\PathOutsideBaseException;
 use FQL\Query\FileQuery;
 use FQL\Utils\FileQueryPathValidator;
 use PHPUnit\Framework\TestCase;
@@ -71,7 +73,154 @@ class FileQueryPathValidatorTest extends TestCase
         /** @var string $normalized */
         $normalized = $method->invoke(null, 'c:\\tmp\\folder\\..\\output\\file.csv');
 
-        $this->assertSame('c:' . DIRECTORY_SEPARATOR . 'tmp' . DIRECTORY_SEPARATOR . 'output' . DIRECTORY_SEPARATOR . 'file.csv', $normalized);
+        // A drive letter with a backslash is an absolute path, as with a slash.
+        $this->assertSame('C:' . DIRECTORY_SEPARATOR . 'tmp' . DIRECTORY_SEPARATOR . 'output' . DIRECTORY_SEPARATOR . 'file.csv', $normalized);
+        $this->assertSame($normalized, $method->invoke(null, 'c:/tmp/folder/../output/file.csv'));
+        $this->assertSame('C:' . DIRECTORY_SEPARATOR . 'file.csv', $method->invoke(null, 'C:\\..\\file.csv'));
+    }
+
+    public function testAbsoluteSourceInsideTheBaseResolves(): void
+    {
+        $fileQuery = new FileQuery(sprintf('json(%s/input/data.json)', $this->basePath));
+
+        $validated = FileQueryPathValidator::validate($fileQuery, $this->basePath);
+
+        $this->assertSame(realpath($this->basePath . '/input/data.json'), $validated->file);
+        // Written with the resolved base, or with `..` back into it.
+        $resolved = (string) realpath($this->basePath);
+        $this->assertSame($validated->file, FileQueryPathValidator::validate(
+            new FileQuery(sprintf('json(%s/input/data.json)', $resolved)),
+            $this->basePath
+        )->file);
+        $this->assertSame($validated->file, FileQueryPathValidator::validate(
+            new FileQuery(sprintf('json(%s/input/../input/data.json)', $this->basePath)),
+            $this->basePath
+        )->file);
+    }
+
+    public function testAbsoluteSourceOutsideTheBaseIsOutside(): void
+    {
+        $outside = $this->basePath . '-outside';
+        mkdir($outside);
+        file_put_contents($outside . '/data.json', '{}');
+        try {
+            $this->expectException(PathOutsideBaseException::class);
+            FileQueryPathValidator::validate(new FileQuery(sprintf('json(%s/data.json)', $outside)), $this->basePath);
+        } finally {
+            $this->removeDirectory($outside);
+        }
+    }
+
+    public function testMissingAbsoluteSourceOutsideTheBaseIsOutside(): void
+    {
+        $this->expectException(PathOutsideBaseException::class);
+        FileQueryPathValidator::validate(new FileQuery('json(/fiquela-nowhere/data.json)'), $this->basePath);
+    }
+
+    public function testMissingAbsoluteSourceInsideTheBaseIsNotFound(): void
+    {
+        $this->expectException(PathNotFoundException::class);
+        FileQueryPathValidator::validate(
+            new FileQuery(sprintf('json(%s/input/missing.json)', $this->basePath)),
+            $this->basePath
+        );
+    }
+
+    public function testAbsoluteTargetInsideTheBaseIsWrittenWhereItPoints(): void
+    {
+        $fileQuery = new FileQuery(sprintf('csv(%s/exports/out.csv)', $this->basePath));
+
+        $validated = FileQueryPathValidator::validate($fileQuery, $this->basePath, false);
+
+        $expected = realpath($this->basePath) . DIRECTORY_SEPARATOR . 'exports' . DIRECTORY_SEPARATOR . 'out.csv';
+        $this->assertSame($expected, $validated->file);
+    }
+
+    public function testAbsoluteTargetOutsideTheBaseIsOutside(): void
+    {
+        $this->expectException(PathOutsideBaseException::class);
+        FileQueryPathValidator::validate(
+            new FileQuery(sprintf('csv(%s-elsewhere/out.csv)', $this->basePath)),
+            $this->basePath,
+            false
+        );
+    }
+
+    public function testAbsolutePathsThroughASymlinkedBase(): void
+    {
+        $link = $this->basePath . '-link';
+        symlink($this->basePath, $link);
+        try {
+            $real = (string) realpath($this->basePath);
+            $data = $real . DIRECTORY_SEPARATOR . 'input' . DIRECTORY_SEPARATOR . 'data.json';
+            $target = $real . DIRECTORY_SEPARATOR . 'out' . DIRECTORY_SEPARATOR . 'x.csv';
+
+            // The base is the link, the paths are written through the real folder.
+            $this->assertSame($data, FileQueryPathValidator::validate(new FileQuery(sprintf('json(%s)', $data)), $link)->file);
+            $this->assertSame(
+                $target,
+                FileQueryPathValidator::validate(new FileQuery(sprintf('csv(%s/out/x.csv)', $real)), $link, false)->file
+            );
+
+            // The base is the real folder, the paths are written through the link.
+            $this->assertSame(
+                $data,
+                FileQueryPathValidator::validate(new FileQuery(sprintf('json(%s/input/data.json)', $link)), $real)->file
+            );
+            $this->assertSame(
+                $target,
+                FileQueryPathValidator::validate(new FileQuery(sprintf('csv(%s/out/x.csv)', $link)), $real, false)->file
+            );
+        } finally {
+            unlink($link);
+        }
+    }
+
+    public function testRelativePathsAreJoinedToTheBaseAsBefore(): void
+    {
+        $base = $this->basePath . '/input';
+        $this->assertSame(
+            realpath($this->basePath . '/input/data.json'),
+            FileQueryPathValidator::validate(new FileQuery('json(./data.json)'), $base)->file
+        );
+        $this->assertSame(
+            realpath($this->basePath . '/input/data.json'),
+            FileQueryPathValidator::validate(new FileQuery('json(../input/data.json)'), $base)->file
+        );
+        $this->expectException(PathOutsideBaseException::class);
+        FileQueryPathValidator::validate(new FileQuery('json(../input/../../data.json)'), $base);
+    }
+
+    /**
+     * @return array<string, array{string, string, string, bool}>
+     */
+    public static function windowsPaths(): array
+    {
+        $ds = DIRECTORY_SEPARATOR;
+        return [
+            'absolute inside' => ['C:\\base', 'C:\\base\\data\\a.json', "C:{$ds}base{$ds}data{$ds}a.json", true],
+            'lower-case drive, slashes' => ['C:\\base', 'c:/base/a.json', "C:{$ds}base{$ds}a.json", true],
+            'relative' => ['C:\\base', 'data\\a.json', "C:{$ds}base{$ds}data{$ds}a.json", true],
+            'relative back out' => ['C:\\base', '..\\a.json', "C:{$ds}a.json", false],
+            'other folder' => ['C:\\base', 'C:\\other\\a.json', "C:{$ds}other{$ds}a.json", false],
+            'other drive' => ['C:\\base', 'D:\\base\\a.json', "D:{$ds}base{$ds}a.json", false],
+            'prefix of the base' => ['C:\\base', 'C:\\base2\\a.json', "C:{$ds}base2{$ds}a.json", false],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('windowsPaths')]
+    public function testWindowsPathsAgainstTheBase(string $base, string $file, string $requested, bool $inside): void
+    {
+        $normalize = new \ReflectionMethod(FileQueryPathValidator::class, 'normalizePath');
+        $requestedPath = new \ReflectionMethod(FileQueryPathValidator::class, 'requestedPath');
+        $within = new \ReflectionMethod(FileQueryPathValidator::class, 'isPathWithinBase');
+
+        /** @var string $normalizedBase */
+        $normalizedBase = $normalize->invoke(null, $base);
+        $path = $requestedPath->invoke(null, $normalizedBase, $file);
+
+        $this->assertSame($requested, $path);
+        $this->assertSame($inside, $within->invoke(null, $path, $normalizedBase));
     }
 
     private function removeDirectory(string $path): void

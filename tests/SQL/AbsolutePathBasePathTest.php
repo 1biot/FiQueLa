@@ -1,0 +1,137 @@
+<?php
+
+namespace SQL;
+
+use FQL\Exception\PathOutsideBaseException;
+use FQL\Query\FileQuery;
+use FQL\Sql\Lint\LintIssue;
+use FQL\Sql\Provider;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * With a base path, an absolute path is read as it is written – not joined to the
+ * base – and must lie inside the base, as a relative path must.
+ */
+class AbsolutePathBasePathTest extends TestCase
+{
+    private string $dir;
+    private string $base;
+
+    protected function setUp(): void
+    {
+        $this->dir = sys_get_temp_dir() . '/fql-absolute-base-' . uniqid();
+        $this->base = $this->dir . '/base';
+        mkdir($this->base, 0775, true);
+        file_put_contents($this->base . '/products.json', '[{"id":1},{"id":2}]');
+        file_put_contents($this->dir . '/outside.json', '[{"id":3}]');
+    }
+
+    protected function tearDown(): void
+    {
+        $this->remove($this->dir);
+    }
+
+    public function testAbsoluteSourceInsideTheBaseIsRead(): void
+    {
+        $sql = sprintf('SELECT id FROM json(%s/products.json)', $this->base);
+        $rows = iterator_to_array(Provider::compile($sql, $this->base)->toQuery()->execute()->fetchAll(), false);
+        $this->assertSame([['id' => 1], ['id' => 2]], $rows);
+    }
+
+    public function testAbsoluteSourceOutsideTheBaseThrows(): void
+    {
+        $this->expectException(PathOutsideBaseException::class);
+        Provider::compile(sprintf('SELECT id FROM json(%s/outside.json)', $this->dir), $this->base)->toQuery();
+    }
+
+    public function testAbsoluteJoinOutsideTheBaseThrows(): void
+    {
+        $sql = sprintf(
+            'SELECT id FROM json(%s/products.json) AS p JOIN json(%s/outside.json) AS o ON p.id = o.id',
+            $this->base,
+            $this->dir
+        );
+        $this->expectException(PathOutsideBaseException::class);
+        Provider::compile($sql, $this->base)->toQuery();
+    }
+
+    public function testAbsoluteIntoInsideTheBaseIsWrittenWhereItPoints(): void
+    {
+        $sql = sprintf('SELECT id FROM json(products.json) INTO csv(%s/out/ids.csv)', $this->base);
+        $query = Provider::compile($sql, $this->base)->toQuery();
+
+        $into = $query->getInto();
+        $this->assertInstanceOf(FileQuery::class, $into);
+        $expected = realpath($this->base) . DIRECTORY_SEPARATOR . 'out' . DIRECTORY_SEPARATOR . 'ids.csv';
+        $this->assertSame($expected, $into->file);
+
+        $query->execute()->into($into);
+        $this->assertSame("id\n1\n2\n", file_get_contents($expected));
+        $this->assertDirectoryDoesNotExist($this->base . $this->base);
+    }
+
+    public function testAbsoluteIntoOutsideTheBaseThrows(): void
+    {
+        $sql = sprintf('SELECT id FROM json(products.json) INTO csv(%s/elsewhere/ids.csv)', $this->dir);
+        try {
+            Provider::compile($sql, $this->base)->toQuery();
+            $this->fail('Expected PathOutsideBaseException');
+        } catch (PathOutsideBaseException) {
+            $this->assertDirectoryDoesNotExist($this->dir . '/elsewhere');
+            $this->assertDirectoryDoesNotExist($this->base . $this->dir);
+        }
+    }
+
+    public function testLintReadsAbsolutePathsAgainstTheBase(): void
+    {
+        $sql = sprintf(
+            'SELECT id FROM json(%s/products.json) JOIN json(%s/outside.json) AS o ON id = o.id'
+                . ' JOIN json(%s/missing.json) AS m ON id = m.id INTO csv(%s/out.csv)',
+            $this->base,
+            $this->dir,
+            $this->base,
+            $this->dir
+        );
+
+        $issues = Provider::lint($sql, true, $this->base)->issues;
+
+        $this->assertSame(
+            [
+                ['file-outside-base', $this->dir . '/outside.json'],
+                ['file-not-found', $this->base . '/missing.json'],
+                ['file-outside-base', $this->dir . '/out.csv'],
+            ],
+            array_map(fn (LintIssue $i): array => [$i->rule, $i->params['path']], $issues)
+        );
+    }
+
+    public function testLintReportsASystemFileAsOutside(): void
+    {
+        $issues = Provider::lint('SELECT * FROM json(/etc/hosts)', true, $this->base)->issues;
+        $this->assertSame(['file-outside-base'], array_map(fn (LintIssue $i): string => $i->rule, $issues));
+    }
+
+    public function testWithoutABasePathAnAbsolutePathIsReadAsWritten(): void
+    {
+        $sql = sprintf('SELECT id FROM json(%s/outside.json)', $this->dir);
+        $rows = iterator_to_array(Provider::compile($sql)->toQuery()->execute()->fetchAll(), false);
+        $this->assertSame([['id' => 3]], $rows);
+    }
+
+    private function remove(string $path): void
+    {
+        if (is_file($path) || is_link($path)) {
+            unlink($path);
+            return;
+        }
+        if (!is_dir($path)) {
+            return;
+        }
+        foreach (scandir($path) ?: [] as $entry) {
+            if ($entry !== '.' && $entry !== '..') {
+                $this->remove($path . DIRECTORY_SEPARATOR . $entry);
+            }
+        }
+        rmdir($path);
+    }
+}
