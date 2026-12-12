@@ -142,6 +142,12 @@ $results = $products
     ->execute();
 ```
 
+The `ON` condition is written as in `WHERE`: the sides of `=` can come in either order
+(`ON c.id = p.category_id`), and any operator, `AND`/`OR`, parentheses and expressions work
+(`ON c.id = p.category_id AND c.active = true`). In the fluent API, `on()` also takes the whole
+condition as one string, and several `on()` calls are joined by `AND`. `SELECT *` returns the
+columns of the `FROM` source followed by each joined row under its alias.
+
 ### UNION — merge results from multiple sources
 
 Combine results from different files, formats, or filter conditions. `UNION` deduplicates, `UNION ALL` keeps every row.
@@ -381,6 +387,7 @@ fiquela-cli "SELECT name, price FROM csv(data.csv).* WHERE price > 100;"
 ## Known Limitations
 
 - `JOIN` keeps the joined (right) source in memory as PHP arrays
+- A `JOIN` whose `ON` has no equality between the two sides (`ON p.price > c.limit`) compares every pair of rows
 - Sorted and joined results keep their rows serialized in a temporary stream: 8 MB in memory, then a file in the system temp directory for as long as the result object lives — plan temp disk space for very large results (on tmpfs it is memory again)
 - `INTO` throws `FileAlreadyExistsException` if the target file already exists
 

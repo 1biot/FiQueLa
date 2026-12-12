@@ -107,7 +107,7 @@ class AstNodePositionTest extends TestCase
         ], $this->pos);
 
         $from = new FromClauseNode($fileNode, 'alias', $this->pos);
-        $join = new JoinClauseNode(JoinType::INNER, $fileNode, 'alias2', $condition, $this->pos);
+        $join = new JoinClauseNode(JoinType::INNER, $fileNode, 'alias2', $conditionGroup, $this->pos);
         $where = new WhereClauseNode($conditionGroup, $this->pos);
         $having = new HavingClauseNode($conditionGroup, $this->pos);
         $groupBy = new GroupByClauseNode([$column], $this->pos);

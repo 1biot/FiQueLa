@@ -548,7 +548,10 @@ class SourcePrinterEditTest extends TestCase
             JoinType::LEFT,
             new FileQueryNode(new FileQuery('csv(c.csv)'), '', self::pos()),
             'c',
-            new ConditionExpressionNode(self::col('c.id'), Operator::EQUAL, self::col('a.id'), self::pos()),
+            new ConditionGroupNode([[
+                'logical' => LogicalOperator::AND,
+                'condition' => new ConditionExpressionNode(self::col('c.id'), Operator::EQUAL, self::col('a.id'), self::pos()),
+            ]], self::pos()),
             self::pos()
         );
         $this->assertEdit(

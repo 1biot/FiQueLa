@@ -6,6 +6,14 @@ use FQL\Enum;
 use FQL\Exception;
 use FQL\Exception\InvalidFormatException;
 use FQL\Interface\Query;
+use FQL\Results\JoinCondition;
+use FQL\Sql;
+use FQL\Sql\Ast\Expression\ColumnReferenceNode;
+use FQL\Sql\Ast\Expression\ConditionExpressionNode;
+use FQL\Sql\Ast\Expression\ConditionGroupNode;
+use FQL\Sql\Ast\Expression\ExpressionNode;
+use FQL\Sql\Ast\Expression\LiteralNode;
+use FQL\Sql\Token\Position;
 use FQL\Stream\ArrayStreamProvider;
 
 /**
@@ -15,9 +23,7 @@ use FQL\Stream\ArrayStreamProvider;
  *     type: Enum\Join,
  *     table: Query,
  *     alias: string,
- *     leftKey: ?string,
- *     operator: ?Enum\Operator,
- *     rightKey: ?string
+ *     condition: ?ConditionGroupNode
  * }
 */
 trait Joinable
@@ -70,19 +76,83 @@ trait Joinable
         return $this;
     }
 
-    public function on(string $leftKey, Enum\Operator $operator, string $rightKey): Query
-    {
+    /**
+     * Adds a condition to the ON of the last join. Several calls are joined by AND.
+     *
+     * - `on('p.id', Operator::EQUAL, 'pr.productId')` compares two columns (or
+     *   expressions), in either order;
+     * - `on('p.id = pr.productId AND pr.currency = "CZK"')` takes a whole condition
+     *   written as in WHERE: any operator, AND/OR/XOR, parentheses, expressions;
+     * - a parsed condition group (used by the SQL builder).
+     *
+     * @throws Exception\JoinException without a join, or with only some of the arguments
+     */
+    public function on(
+        string|ConditionGroupNode $condition,
+        ?Enum\Operator $operator = null,
+        ?string $rightKey = null
+    ): Query {
         $joinKey = array_key_last($this->joins);
         if ($joinKey === null) {
             throw new Exception\JoinException('Cannot use "ON" condition without a join');
         }
 
-        $join = &$this->joins[$joinKey];
-        $join['leftKey'] = $leftKey;
-        $join['operator'] = $operator;
-        $join['rightKey'] = $rightKey;
+        if ($condition instanceof ConditionGroupNode) {
+            $group = $condition;
+        } elseif ($operator === null && $rightKey === null) {
+            $group = Sql\Provider::parseCondition($condition);
+        } elseif ($operator !== null && $rightKey !== null) {
+            $group = new ConditionGroupNode([[
+                'logical' => Enum\LogicalOperator::AND,
+                'condition' => new ConditionExpressionNode(
+                    $this->joinOperand($condition),
+                    $operator,
+                    $this->joinOperand($rightKey),
+                    Position::synthetic()
+                ),
+            ]], Position::synthetic());
+        } else {
+            throw new Exception\JoinException(
+                'ON takes either a whole condition, or a left key, an operator and a right key'
+            );
+        }
+
+        if ($group->entries === []) {
+            throw new Exception\JoinException('ON condition cannot be empty');
+        }
+
+        $existing = $this->joins[$joinKey]['condition'];
+        if ($existing === null) {
+            $this->joins[$joinKey]['condition'] = $group;
+        } else {
+            // A group of several conditions keeps them together: `a AND (b OR c)`.
+            $this->joins[$joinKey]['condition'] = $existing->withAppended(
+                Enum\LogicalOperator::AND,
+                count($group->entries) === 1 ? $group->entries[0]['condition'] : $group
+            );
+        }
 
         return $this;
+    }
+
+    /**
+     * A key of the three-argument on(): a column path (`id`, `pr.productId`,
+     * `` `my key` ``) is a column, as on() has always read it, even where FQL would
+     * read a number; any other expression (`LOWER(code)`, `price * 2`) is evaluated.
+     */
+    private function joinOperand(string $key): ExpressionNode
+    {
+        try {
+            $node = Sql\Provider::parseExpression($key);
+        } catch (Sql\Parser\ParseException) {
+            $node = null;
+        }
+
+        if ($node === null || $node instanceof ColumnReferenceNode || $node instanceof LiteralNode) {
+            return new ColumnReferenceNode($key, Position::synthetic());
+        }
+
+        return $node;
     }
 
     private function asJoin(string $alias): void
@@ -109,9 +179,7 @@ trait Joinable
             'type' => $type,
             'table' => $query,
             'alias' => $alias,
-            'leftKey' => null,
-            'operator' => null,
-            'rightKey' => null,
+            'condition' => null,
         ];
     }
 
@@ -142,9 +210,7 @@ trait Joinable
             }
 
             $alias = ' AS ' . $join['alias'];
-            $condition = $join['leftKey'] && $join['rightKey']
-                ? sprintf('%s %s %s', $join['leftKey'], $join['operator']->value ?? '', $join['rightKey'])
-                : '[No Condition]';
+            $condition = JoinCondition::render($join['condition']);
 
             $joinStrings[] = PHP_EOL . sprintf(
                 '%s %s%s ON %s',

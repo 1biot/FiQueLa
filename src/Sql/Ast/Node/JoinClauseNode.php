@@ -3,7 +3,7 @@
 namespace FQL\Sql\Ast\Node;
 
 use FQL\Sql\Ast\AstNode;
-use FQL\Sql\Ast\Expression\ConditionExpressionNode;
+use FQL\Sql\Ast\Expression\ConditionGroupNode;
 use FQL\Sql\Ast\Expression\ExpressionNode;
 use FQL\Sql\Ast\JoinType;
 use FQL\Sql\Ast\HasSpan;
@@ -16,7 +16,7 @@ final readonly class JoinClauseNode implements AstNode, HasSpan
         public JoinType $type,
         public ExpressionNode $source,
         public string $alias,
-        public ConditionExpressionNode $on,
+        public ConditionGroupNode $on,
         public Position $position,
         public ?Span $span = null
     ) {
@@ -77,7 +77,7 @@ final readonly class JoinClauseNode implements AstNode, HasSpan
     /**
      * Copy with another `on` (and no span: it no longer matches the source).
      */
-    public function withOn(ConditionExpressionNode $on): self
+    public function withOn(ConditionGroupNode $on): self
     {
         return new self(
             $this->type,

@@ -79,15 +79,21 @@ class StreamResultsTest extends TestCase
         $rightQuery = $this->right->query()->select('id, label');
         $query = $this->left->query()
             ->select('id')
-            ->select('label')
+            ->select('value')
+            ->select('r.id')->as('rightId')
+            ->select('r.label')->as('label')
             ->rightJoin($rightQuery, 'r')
             ->on('id', Operator::EQUAL, 'id');
 
         $rows = iterator_to_array($query->execute()->fetchAll());
-        $ids = array_column($rows, 'id');
 
-        $this->assertCount(3, $rows);
-        $this->assertContains(4, $ids);
+        // The left table stays at the top of the row and the right one under its
+        // alias; the right row no left row matched comes last, with NULL left columns.
+        $this->assertSame([
+            ['id' => 1, 'value' => 10, 'rightId' => 1, 'label' => 'One'],
+            ['id' => 3, 'value' => 50, 'rightId' => 3, 'label' => 'Three'],
+            ['id' => null, 'value' => null, 'rightId' => 4, 'label' => 'Four'],
+        ], $rows);
     }
 
     public function testOrderByNestedFieldAsc(): void

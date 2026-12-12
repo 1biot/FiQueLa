@@ -44,6 +44,12 @@ class Stream extends ResultsProvider implements Aggregable
     /** Serialized rows are written to the temporary stream in chunks of this size. */
     private const SORT_WRITE_CHUNK = 65536;
 
+    /** Hashmap entry of all right rows of a join without an equality between the sides. */
+    private const JOIN_ALL_ROWS = '*';
+
+    /** Hashmap entry of the right rows whose key cannot match (NULL), kept for RIGHT and FULL JOIN. */
+    private const JOIN_NO_KEY = "\0";
+
     /** @var array<string, float|null> */
     private array $avgCache = [];
 
@@ -87,6 +93,7 @@ class Stream extends ResultsProvider implements Aggregable
         private ?ExplainCollector $collector = null,
         private readonly ?string $fromAlias = null,
     ) {
+        $this->validateJoinAliases();
         $this->groupByExpressions = $this->resolveGroupByAliases();
         [$this->hiddenAggregates, $this->hiddenAggregateAliases] = $this->collectHiddenAggregates();
         $this->hiddenKeys = array_keys($this->hiddenAggregates + $this->hiddenAggregateAliases);
@@ -196,8 +203,8 @@ class Stream extends ResultsProvider implements Aggregable
     {
         if (!$analyze) {
             $joinNotes = [];
-            foreach ($this->joins as $join) {
-                $joinNotes[] = $this->getJoinNote($join);
+            foreach ($this->joins as $i => $join) {
+                $joinNotes[] = $this->getJoinNote($join, $i);
             }
 
             $collector = new ExplainCollector();
@@ -352,10 +359,17 @@ class Stream extends ResultsProvider implements Aggregable
             return $stream;
         }
 
-        return (function () use ($stream) {
+        $alias = $this->fromAlias;
+        return (function () use ($stream, $alias) {
             foreach ($stream as $item) {
+                if (array_key_exists($alias, $item)) {
+                    throw new Exception\AliasException(sprintf(
+                        'FROM alias "%s" is also a field of the source; choose another alias',
+                        $alias
+                    ));
+                }
                 /** @var StreamProviderArrayIteratorValue $wrapped */
-                $wrapped = [$this->fromAlias => $item] + $item;
+                $wrapped = [$alias => $item] + $item;
                 yield $wrapped;
             }
         })();
@@ -390,18 +404,18 @@ class Stream extends ResultsProvider implements Aggregable
     /**
      * @param JoinAbleArray $join
      */
-    private function getJoinNote(array $join): string
+    private function getJoinNote(array $join, int $index): string
     {
         $aliasNote = ' AS ' . $join['alias'];
-        $operator = ($join['operator'] ?? Enum\Operator::EQUAL)->value;
-        $leftKey = $join['leftKey'] ?? '';
-        $rightKey = $join['rightKey'] ?? '';
-        $condition = $leftKey !== '' && $rightKey !== ''
-            ? sprintf('%s %s %s', $leftKey, $operator, $rightKey)
-            : '[No Condition]';
-
+        $condition = JoinCondition::render($join['condition']);
         $source = (string) $join['table']->provideFileQuery();
-        return sprintf('%s%s ON %s (%s)', $join['type']->value, $aliasNote, $condition, $source);
+        $note = sprintf('%s%s ON %s (%s)', $join['type']->value, $aliasNote, $condition, $source);
+
+        if ($join['condition'] !== null && !$this->joinCondition($index)->hasKeys()) {
+            $note .= ', every pair of rows compared';
+        }
+
+        return $note;
     }
 
     private function getWhereNote(): string
@@ -472,7 +486,7 @@ class Stream extends ResultsProvider implements Aggregable
     private function applyJoins(\Traversable $data, array $joinIndices = []): \Traversable
     {
         foreach ($this->joins as $i => $join) {
-            $data = $this->applyJoinInstrumented($data, $join, $joinIndices[$i] ?? null);
+            $data = $this->applyJoinInstrumented($data, $i, $joinIndices[$i] ?? null);
         }
         return $data;
     }
@@ -480,14 +494,14 @@ class Stream extends ResultsProvider implements Aggregable
     /**
      * Wraps applyJoin with collector instrumentation.
      * @param \Traversable<StreamProviderArrayIteratorValue> $leftData
-     * @param JoinAbleArray $join
+     * @param int $index Index of the join in the query.
      * @param int|null $joinIdx Pre-allocated collector index for this join phase.
      * @return \Traversable<StreamProviderArrayIteratorValue>
      */
-    private function applyJoinInstrumented(\Traversable $leftData, array $join, ?int $joinIdx = null): \Traversable
+    private function applyJoinInstrumented(\Traversable $leftData, int $index, ?int $joinIdx = null): \Traversable
     {
         if ($this->collector === null || $joinIdx === null) {
-            yield from $this->applyJoin($leftData, $join);
+            yield from $this->applyJoin($leftData, $index);
             return;
         }
 
@@ -502,7 +516,7 @@ class Stream extends ResultsProvider implements Aggregable
             }
         })();
 
-        foreach ($this->applyJoin($countedInput, $join) as $item) {
+        foreach ($this->applyJoin($countedInput, $index) as $item) {
             $this->collector->incrementOut($joinIdx);
             yield $item;
         }
@@ -511,105 +525,191 @@ class Stream extends ResultsProvider implements Aggregable
     }
 
     /**
-     * Applies a single join to the dataset.
+     * Applies one join to the rows of the tables before it.
+     *
+     * The joined (right) table is read whole into a hashmap, keyed by the values of the
+     * equalities in ON between the two sides ({@see JoinCondition}); without any, all
+     * its rows share one entry and every left row is compared with each of them. The
+     * left rows stream through: each yields a row per matching right row, the right
+     * row under the join alias. LEFT and FULL JOIN yield a left row without a match
+     * with NULL columns of the right table; RIGHT and FULL JOIN yield the right rows
+     * no left row matched at the end, with NULL columns of the tables before the join.
+     *
      * @param \Traversable<StreamProviderArrayIteratorValue> $leftData The left dataset.
-     * @param JoinAbleArray $join The join definition.
+     * @param int $index Index of the join in the query.
      * @return \Traversable<StreamProviderArrayIteratorValue> The resulting dataset after the join.
+     * @throws Exception\JoinException without an ON condition, or when the alias is a field of the left rows
      */
-    private function applyJoin(\Traversable $leftData, array $join): \Traversable
+    private function applyJoin(\Traversable $leftData, int $index): \Traversable
     {
-        // Always execute right side (needed in any case)
-        $rightData = $join['table']->execute(self::class)->getIterator();
+        $join = $this->joins[$index];
         $alias = $join['alias'];
-        $leftKey = $join['leftKey'] ?? '';
-        $rightKey = $join['rightKey'] ?? '';
-        $leftKey = $this->isBacktick($leftKey) ? $this->removeQuotes($leftKey) : $leftKey;
-        $rightKey = $this->isBacktick($rightKey) ? $this->removeQuotes($rightKey) : $rightKey;
-        $operator = $join['operator'] ?? Enum\Operator::EQUAL;
-        $type = $join['type'];
+        $condition = $this->joinCondition($index);
+        $keepUnmatchedLeft = $join['type'] === Enum\Join::LEFT || $join['type'] === Enum\Join::FULL;
+        $keepUnmatchedRight = $join['type'] === Enum\Join::RIGHT || $join['type'] === Enum\Join::FULL;
 
-        // If RIGHT JOIN, swap sides and keys AFTER both are Traversable
-        if ($type === Enum\Join::RIGHT) {
-            $temp = $leftData;
-            $leftData = $rightData;
-            $rightData = $temp;
-
-            $tempKey = $leftKey;
-            $leftKey = $rightKey;
-            $rightKey = $tempKey;
-
-            $type = Enum\Join::LEFT; // treat as LEFT join from swapped view
-        }
-
-        // Strip join alias prefix from keys when accessing raw (unaliased) table data
-        $rawRightKey = ($alias !== '' && str_starts_with($rightKey, $alias . '.'))
-            ? substr($rightKey, strlen($alias) + 1)
-            : $rightKey;
-        $rawLeftKey = ($alias !== '' && str_starts_with($leftKey, $alias . '.'))
-            ? substr($leftKey, strlen($alias) + 1)
-            : $leftKey;
-
-        // Build a hashmap for the right table. Every join, and every pass over
-        // the stream, gets a hashmap of its own: a shared one would mix the
-        // right tables of several joins and grow with each pass.
+        // Every join, and every pass over the stream, gets a hashmap of its own: a
+        // shared one would mix the right tables of several joins and grow with each pass.
         $hashMap = clone $this->joinHashMap;
         $hashMap->clear();
-        foreach ($rightData as $row) {
-            $key = $this->accessNestedValue($row, $rawRightKey, false);
-            if (is_int($key) || is_string($key)) {
-                $hashMap->set($key, $row);
+
+        // The hashmap holds the right rows themselves; a row is wrapped in
+        // [number, row, key values] only when RIGHT and FULL JOIN need its number to
+        // know which rows matched, or a `==` key needs its values compared again.
+        $checkValues = !$condition->hashKeyDecides();
+        $wrap = $keepUnmatchedRight || $checkValues;
+
+        $rightStructure = null;
+        $rightIndex = 0;
+        foreach ($join['table']->execute(self::class)->getIterator() as $rightRow) {
+            $rightStructure ??= array_keys($rightRow);
+            $values = $condition->rightValues($rightRow);
+            $key = $condition->hasKeys() ? JoinCondition::hashKey($values) : self::JOIN_ALL_ROWS;
+            if ($key === null) {
+                // A key value NULL matches nothing; only RIGHT and FULL JOIN still need the row.
+                if (!$keepUnmatchedRight) {
+                    continue;
+                }
+                $key = self::JOIN_NO_KEY;
             }
+            $hashMap->set($key, $wrap ? [$rightIndex++, $rightRow, $checkValues ? $values : null] : $rightRow);
         }
+        unset($values);
 
-        unset($rightData);
+        $rightStructure ??= [];
 
-        // Get the structure of the right table from the hashmap
-        $rightStructure = $hashMap->getStructure();
-        $usedRightKeys = [];
+        $nullRight = array_fill_keys($rightStructure, null);
+        /** @var array<int, true> $matchedRight */
+        $matchedRight = [];
+        /** @var array<int|string, null> $nullLeft every field of the left rows, NULL */
+        $nullLeft = [];
 
         foreach ($leftData as $leftRow) {
-            $leftKeyValue = $this->accessNestedValue($leftRow, $leftKey, false)
-                ?? $this->accessNestedValue($leftRow, $rawLeftKey, false);
-            if ((is_int($leftKeyValue) || is_string($leftKeyValue)) && $hashMap->has($leftKeyValue)) {
-                // Handle matches (n * n)
-                foreach ($hashMap->get($leftKeyValue) as $rightRow) {
-                    /** @var StreamProviderArrayIteratorValue $joinedRow */
-                    $joinedRow = $alias
-                        ? array_merge($leftRow, [$alias => $rightRow])
-                        : array_merge($leftRow, $rightRow);
-
-                    $rightValue = $this->accessNestedValue($rightRow, $rawRightKey, false);
-                    if ($operator->evaluate($leftKeyValue, $rightValue)) {
-                        yield $joinedRow;
-                        $usedRightKeys[$leftKeyValue] = true;
-                    }
+            if (array_key_exists($alias, $leftRow)) {
+                throw new Exception\JoinException(sprintf(
+                    'JOIN alias "%s" is also a field of the rows it joins to; choose another alias',
+                    $alias
+                ));
+            }
+            if ($keepUnmatchedRight) {
+                foreach ($leftRow as $field => $_) {
+                    $nullLeft[$field] = null;
                 }
-            } elseif ($type === Enum\Join::LEFT || $type === Enum\Join::FULL) {
-                // Emit unmatched left row (null right side)
-                $nullRow = array_fill_keys($rightStructure, null);
-                /** @var StreamProviderArrayIteratorValue $joinedRow */
-                $joinedRow = $alias
-                    ? array_merge($leftRow, [$alias => $nullRow])
-                    : array_merge($leftRow, $nullRow);
+            }
 
+            $leftValues = $condition->leftValues($leftRow);
+            $key = $condition->hasKeys() ? JoinCondition::hashKey($leftValues) : self::JOIN_ALL_ROWS;
+            $matched = false;
+            if ($key !== null) {
+                foreach ($hashMap->get($key) as $entry) {
+                    if ($wrap) {
+                        /** @var array{int, StreamProviderArrayIteratorValue, list<mixed>|null} $entry */
+                        [$entryIndex, $rightRow, $rightValues] = $entry;
+                        if ($checkValues && !$condition->keysMatch($leftValues, $rightValues ?? [])) {
+                            continue;
+                        }
+                    } else {
+                        /** @var StreamProviderArrayIteratorValue $entry */
+                        $entryIndex = null;
+                        $rightRow = $entry;
+                    }
+                    $joinedRow = $leftRow;
+                    $joinedRow[$alias] = $rightRow;
+                    if (!$condition->residualMatches($joinedRow, $rightRow)) {
+                        continue;
+                    }
+                    $matched = true;
+                    if ($entryIndex !== null) {
+                        $matchedRight[$entryIndex] = true;
+                    }
+                    /** @var StreamProviderArrayIteratorValue $joinedRow */
+                    yield $joinedRow;
+                }
+            }
+
+            if (!$matched && $keepUnmatchedLeft) {
+                $joinedRow = $leftRow;
+                $joinedRow[$alias] = $nullRight;
+                /** @var StreamProviderArrayIteratorValue $joinedRow */
                 yield $joinedRow;
             }
         }
 
-        // Emit unmatched right rows (FULL JOIN only)
-        if ($type === Enum\Join::FULL) {
-            foreach ($hashMap->getAll() as $key => $rightRows) {
-                if (!isset($usedRightKeys[$key])) {
-                    foreach ($rightRows as $rightRow) {
-                        $nullRow = array_fill_keys(array_keys($leftRow ?? []), null);
-                        $joinedRow = $alias
-                            ? array_merge($nullRow, [$alias => $rightRow])
-                            : array_merge($nullRow, $rightRow);
+        if (!$keepUnmatchedRight) {
+            return;
+        }
 
-                        yield $joinedRow;
-                    }
+        foreach ($hashMap->getAll() as $entries) {
+            /** @var array{int, StreamProviderArrayIteratorValue, list<mixed>|null} $entry */
+            foreach ($entries as $entry) {
+                if (isset($matchedRight[$entry[0]])) {
+                    continue;
                 }
+                $joinedRow = $nullLeft;
+                $joinedRow[$alias] = $entry[1];
+                /** @var StreamProviderArrayIteratorValue $joinedRow */
+                yield $joinedRow;
             }
+        }
+    }
+
+    /** @var array<int, JoinCondition> by index of the join */
+    private array $joinConditions = [];
+
+    /**
+     * The ON condition of a join, split for the hash join.
+     *
+     * @throws Exception\JoinException when the join has no ON condition
+     */
+    private function joinCondition(int $index): JoinCondition
+    {
+        if (isset($this->joinConditions[$index])) {
+            return $this->joinConditions[$index];
+        }
+
+        $join = $this->joins[$index];
+        if ($join['condition'] === null) {
+            throw new Exception\JoinException(sprintf(
+                'JOIN AS %s has no ON condition. Add one with ->on()',
+                $join['alias']
+            ));
+        }
+
+        $leftAliases = $this->fromAlias !== null ? [$this->fromAlias] : [];
+        foreach (array_slice($this->joins, 0, $index) as $earlier) {
+            $leftAliases[] = $earlier['alias'];
+        }
+
+        return $this->joinConditions[$index] = new JoinCondition(
+            $join['condition'],
+            $join['alias'],
+            $leftAliases,
+            $this->expressionEvaluator()
+        );
+    }
+
+    /**
+     * Every JOIN needs an alias of its own, other than the FROM alias: a second one
+     * would overwrite the columns of the first in the joined row.
+     *
+     * @throws Exception\AliasException
+     */
+    private function validateJoinAliases(): void
+    {
+        $seen = $this->fromAlias !== null ? [$this->fromAlias => 'FROM'] : [];
+        foreach ($this->joins as $join) {
+            $alias = $join['alias'];
+            if ($alias === '') {
+                throw new Exception\AliasException('JOIN alias cannot be empty');
+            }
+            if (isset($seen[$alias])) {
+                throw new Exception\AliasException(sprintf(
+                    'Alias "%s" is used by %s; every source needs an alias of its own',
+                    $alias,
+                    $seen[$alias] === 'FROM' ? 'FROM and by a JOIN' : 'two JOINs'
+                ));
+            }
+            $seen[$alias] = 'JOIN';
         }
     }
 
@@ -629,8 +729,8 @@ class Stream extends ResultsProvider implements Aggregable
         /** @var int[] $joinIndices */
         $joinIndices = [];
         if ($c !== null && $this->hasJoin()) {
-            foreach ($this->joins as $join) {
-                $joinIndices[] = $c->addPhase($this->prefixPhase('join'), $this->getJoinNote($join), true);
+            foreach ($this->joins as $i => $join) {
+                $joinIndices[] = $c->addPhase($this->prefixPhase('join'), $this->getJoinNote($join, $i), true);
             }
         }
 
@@ -800,7 +900,7 @@ class Stream extends ResultsProvider implements Aggregable
     {
         $result = [];
         if ($this->selectedFields === []) {
-            $result = $item;
+            $result = $this->withoutFromAlias($item);
         }
 
         foreach ($this->selectedFields as $finalField => $fieldData) {
@@ -813,7 +913,7 @@ class Stream extends ResultsProvider implements Aggregable
                 ? $this->removeQuotes($finalField)
                 : $this->removeAllBackticks($finalField);
             if ($fieldName === Query::SELECT_ALL) {
-                $result = array_merge($result, $item);
+                $result = array_merge($result, $this->withoutFromAlias($item));
                 continue;
             } elseif (str_ends_with($fieldData['originField'], '.*')) {
                 $expanded = $this->accessNestedValue(
@@ -857,6 +957,21 @@ class Stream extends ResultsProvider implements Aggregable
         }
 
         return $result;
+    }
+
+    /**
+     * The row without the FROM alias: `*` gives the columns of the source once, not
+     * also nested under the alias. The alias stays in the row for `p.name` and `p.*`.
+     *
+     * @param StreamProviderArrayIteratorValue $item
+     * @return array<int|string, mixed>
+     */
+    private function withoutFromAlias(array $item): array
+    {
+        if ($this->fromAlias !== null) {
+            unset($item[$this->fromAlias]);
+        }
+        return $item;
     }
 
     /** @var array<string, \FQL\Sql\Support\AliasPath>|null keyed by the flat output key */

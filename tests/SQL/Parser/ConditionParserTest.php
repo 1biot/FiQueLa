@@ -237,4 +237,31 @@ class ConditionParserTest extends TestCase
         $this->expectException(ParseException::class);
         $this->firstCondition('SELECT * FROM x WHERE a NOT 5');
     }
+
+    public function testJoinOnIsAGroupOfConditions(): void
+    {
+        $sql = 'SELECT * FROM json(a.json) AS a JOIN json(b.json) AS b ON b.id = a.id AND (b.x > 1 OR a.y IS NULL) '
+            . 'LEFT JOIN json(c.json) AS c ON c.id = a.id WHERE a.z = 1';
+        /** @var SelectStatementNode $ast */
+        $ast = Parser::create()->parse(new TokenStream((new Tokenizer())->tokenize($sql)));
+
+        $on = $ast->joins[0]->on;
+        $this->assertCount(2, $on->entries);
+        $this->assertInstanceOf(ConditionExpressionNode::class, $on->entries[0]['condition']);
+        $this->assertSame(Enum\LogicalOperator::AND, $on->entries[1]['logical']);
+        $this->assertInstanceOf(ConditionGroupNode::class, $on->entries[1]['condition']);
+        $this->assertSame('b.id = a.id AND (b.x > 1 OR a.y IS NULL)', $on->span?->slice($sql));
+        // The condition ends where the next JOIN and the WHERE start.
+        $this->assertCount(1, $ast->joins[1]->on->entries);
+        $this->assertNotNull($ast->where);
+    }
+
+    public function testEmptyJoinOnThrows(): void
+    {
+        $this->expectException(ParseException::class);
+        $this->expectExceptionMessage('in JOIN ON condition');
+        Parser::create()->parse(new TokenStream((new Tokenizer())->tokenize(
+            'SELECT * FROM json(a.json) AS a JOIN json(b.json) AS b ON WHERE a.id = 1'
+        )));
+    }
 }

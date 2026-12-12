@@ -101,6 +101,26 @@ class LinterTest extends TestCase
         $this->assertStringContainsString('"x"', $issue->message);
     }
 
+    public function testDuplicateJoinAlias(): void
+    {
+        $sql = 'SELECT p.name FROM json(a.json) AS p JOIN json(b.json) AS p ON p.id = p.x '
+            . 'JOIN json(c.json) AS q ON q.id = p.id LEFT JOIN json(d.json) AS `q` ON q.id = p.id';
+        $issues = Provider::lint($sql)->issues;
+
+        $this->assertCount(2, $issues);
+        $this->assertSame(['duplicate-alias', 'duplicate-alias'], array_column($issues, 'rule'));
+        $this->assertStringContainsString('Alias "p" is used by FROM and by a JOIN', $issues[0]->message);
+        $this->assertStringContainsString('Alias "q" is used by two JOINs', $issues[1]->message);
+        $this->assertSame(['p', '`q`'], [$issues[0]->span?->slice($sql), $issues[1]->span?->slice($sql)]);
+        $this->assertSame(['alias' => 'q'], $issues[1]->params);
+    }
+
+    public function testDistinctJoinAliasesClean(): void
+    {
+        $report = Provider::lint('SELECT p.name FROM json(a.json) AS p JOIN json(b.json) AS q ON q.id = p.id');
+        $this->assertCount(0, $report);
+    }
+
     public function testDistinctAliasesClean(): void
     {
         $report = Provider::lint('SELECT a AS x, b AS y FROM json(products.json)');
