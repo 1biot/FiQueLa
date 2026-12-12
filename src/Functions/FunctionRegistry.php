@@ -22,11 +22,25 @@ use Nette\Neon\Neon;
  * {@see FunctionRegistrationException}. Use {@see override()} to explicitly
  * replace an existing entry.
  *
- * Cache resolution (by priority):
+ * Cache resolution (by priority), the first writable folder wins:
  *  1. `setCacheDir($dir)` — explicit user location
- *  2. library root (`__DIR__`) if writable
- *  3. `sys_get_temp_dir()`
+ *  2. library root (`__DIR__`)
+ *  3. `fiquela-<euid>` in `sys_get_temp_dir()`, a folder of the current
+ *     user with permissions `0700`. It is created when missing; an existing
+ *     one is used only when it is a directory (not a symlink) owned by the
+ *     current user that neither group nor others may write. Needs
+ *     `ext-posix` (`posix_geteuid()`) and is skipped on Windows, where the
+ *     owner of a file cannot be checked.
  *  4. no cache — parse neon every bootstrap
+ *
+ * The cache is PHP code loaded with `include`, so a cache file is loaded only
+ * when it is a regular file (not a symlink) owned by the current user that
+ * neither group nor others may write; any other file is ignored and the
+ * registry is built from the neon sources. Without `ext-posix` the owner is
+ * not checked, and on Windows only the file type is. The cache is written to
+ * a temporary file in the same folder and renamed over the old one, so no
+ * process reads a half-written file and a symlink in its place is replaced,
+ * not written through.
  *
  * `loadConfig($path)` appends the given neon file as an additional source;
  * the cache key incorporates the source list + mtimes for invalidation.
@@ -237,7 +251,9 @@ final class FunctionRegistry
         foreach ($sources as $path) {
             self::loadSource($path);
         }
-        self::writeCache();
+        if ($cacheFile !== null) {
+            self::writeCache($cacheFile);
+        }
     }
 
     /**
@@ -369,17 +385,84 @@ final class FunctionRegistry
             $candidates[] = rtrim(self::$cacheDir, '/\\');
         }
         $candidates[] = __DIR__;
-        $candidates[] = rtrim(sys_get_temp_dir(), '/\\');
 
         foreach ($candidates as $dir) {
-            if (!is_dir($dir)) {
-                continue;
-            }
-            if (is_writable($dir) || is_writable($dir . DIRECTORY_SEPARATOR . self::CACHE_FILENAME)) {
+            // The cache is written next to the old one and renamed over it,
+            // so the folder itself has to be writable.
+            if (is_dir($dir) && is_writable($dir)) {
                 return $dir . DIRECTORY_SEPARATOR . self::CACHE_FILENAME;
             }
         }
-        return null;
+
+        $tempDir = self::userTempDir(sys_get_temp_dir());
+        return $tempDir === null ? null : $tempDir . DIRECTORY_SEPARATOR . self::CACHE_FILENAME;
+    }
+
+    /**
+     * The effective user id of the process, or `null` when it cannot be
+     * known: without `ext-posix`, and on Windows (`fileowner()` returns 0
+     * there). `getmyuid()` is not used, it returns the owner of the script.
+     */
+    private static function effectiveUid(): ?int
+    {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            return null;
+        }
+        return posix_geteuid();
+    }
+
+    /**
+     * The private cache folder of the current user in `$baseDir`
+     * (`fiquela-<euid>`, created with permissions `0700`), or `null` when it
+     * cannot be created, is not a directory (a symlink included), belongs to
+     * another user or may be written by group or others. Another user who
+     * creates the folder first only disables the cache.
+     */
+    private static function userTempDir(string $baseDir): ?string
+    {
+        $uid = self::effectiveUid();
+        if ($uid === null) {
+            return null;
+        }
+
+        $dir = rtrim($baseDir, '/\\') . DIRECTORY_SEPARATOR . 'fiquela-' . $uid;
+        if (@mkdir($dir, 0700)) {
+            // mkdir() applies the umask; make sure of the permissions.
+            @chmod($dir, 0700);
+        }
+
+        clearstatcache(true, $dir);
+        $stat = @lstat($dir);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0040000) {
+            return null;
+        }
+        if ($stat['uid'] !== $uid || ($stat['mode'] & 0022) !== 0) {
+            return null;
+        }
+        return $dir;
+    }
+
+    /**
+     * Whether a cache file may be loaded with `include`: a regular file, not
+     * a symlink, owned by the current user, that neither group nor others may
+     * write. Without `ext-posix` the owner cannot be checked; on Windows the
+     * permission bits do not say who may write either, so only the type is.
+     */
+    private static function isTrustedCacheFile(string $cacheFile): bool
+    {
+        clearstatcache(true, $cacheFile);
+        $stat = @lstat($cacheFile);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+            return false;
+        }
+        if (PHP_OS_FAMILY === 'Windows') {
+            return true;
+        }
+        if (($stat['mode'] & 0022) !== 0) {
+            return false;
+        }
+        $uid = self::effectiveUid();
+        return $uid === null || $stat['uid'] === $uid;
     }
 
     /**
@@ -413,6 +496,9 @@ final class FunctionRegistry
      */
     private static function loadCache(string $cacheFile): ?array
     {
+        if (!self::isTrustedCacheFile($cacheFile)) {
+            return null;
+        }
         /** @var mixed $payload */
         $payload = @include $cacheFile;
         if (!is_array($payload) || !isset($payload['scalar'], $payload['aggregate'])) {
@@ -435,13 +521,14 @@ final class FunctionRegistry
     /**
      * Writes the registry as built from the sources. Called only right after
      * the bootstrap, before any runtime register / override / unregister.
+     *
+     * The content goes to a new temporary file in the same folder, which is
+     * then renamed over the cache file: a process that includes the cache
+     * reads either the old file or the whole new one, and a symlink in its
+     * place is replaced instead of written through.
      */
-    private static function writeCache(): void
+    private static function writeCache(string $path): void
     {
-        $path = self::cacheFilePath();
-        if ($path === null) {
-            return;
-        }
         if (self::$scalar === null || self::$aggregate === null) {
             return;
         }
@@ -453,6 +540,20 @@ final class FunctionRegistry
             'sources' => self::allSources(),
         ];
         $content = "<?php\n\nreturn " . var_export($payload, true) . ";\n";
-        @file_put_contents($path, $content, LOCK_EX);
+
+        $tmpPath = sprintf('%s.%s.tmp', $path, bin2hex(random_bytes(8)));
+        // Mode "x" creates the file and fails when anything (a symlink too)
+        // already exists under the name.
+        $handle = @fopen($tmpPath, 'x');
+        if ($handle === false) {
+            return;
+        }
+        $written = @fwrite($handle, $content);
+        fclose($handle);
+        // Never writable by group or others, otherwise the next bootstrap
+        // would refuse the file.
+        if ($written !== strlen($content) || !@chmod($tmpPath, 0644 & ~umask()) || !@rename($tmpPath, $path)) {
+            @unlink($tmpPath);
+        }
     }
 }

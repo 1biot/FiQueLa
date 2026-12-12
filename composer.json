@@ -25,6 +25,7 @@
     "flow-php/parquet": "^0.48"
   },
   "suggest": {
+    "ext-posix": "Function registry cache in a private folder of the system temp directory when no other cache folder is writable",
     "flow-php/parquet": "Read Parquet files with parquet(...) (PHP 8.3+, ext-bcmath, ext-zlib)",
     "ext-arrow": "Native, faster Parquet reading for flow-php/parquet (flow-php/arrow-ext)"
   },

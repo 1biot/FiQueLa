@@ -65,6 +65,11 @@ composer require 1biot/fiquela
 Requires PHP 8.2+ with `ext-fileinfo`, `ext-json`,  `ext-mbstring`, `ext-xmlreader`, `ext-libxml` and
 `ext-iconv`.
 
+The list of functions is compiled into a PHP file loaded with `include`: into the folder set by
+`FunctionRegistry::setCacheDir()`, else into the library folder if it is writable, else into a private folder of
+the current user in the system temp directory (`fiquela-<uid>`, permissions `0700`; needs `ext-posix`, not on
+Windows). A cache file that is a symlink, belongs to another user or may be written by others is ignored.
+
 Reading Parquet files is optional and needs PHP 8.3+ with `ext-bcmath` and `ext-zlib`. The native
 [`flow-php/arrow-ext`](https://flow-php.com/documentation/components/extensions/arrow-ext/) extension, when loaded,
 makes it faster:
