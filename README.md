@@ -228,10 +228,12 @@ FROM csv(items.csv).*
 HAVING b != "unknown"
 ```
 
-`WHERE` runs before `SELECT`, so it cannot read a SELECT alias, as in SQL: a condition on an alias throws
+`WHERE` runs before `SELECT`, so it cannot read a SELECT alias, as in SQL: reading an alias in `WHERE` throws
 `QueryLogicException`. Repeat the alias's expression in `WHERE` (`WHERE LOWER(brand) != "unknown"`), or filter by
 the alias in `HAVING`. A source column with the same name as an alias is read as any column; in a source without a
-fixed set of columns (JSON, XML, …) a row without that field throws.
+fixed set of columns (JSON, XML, …) a row without that field throws when the name is read, so a `CASE` branch that
+is not taken does not. Names follow the rules of field access: `` `b` `` is the alias `b`, `` `b.label` `` the alias
+``AS `b.label` ``, and `WHERE info.price` reads the path of the source even when `AS info.price` is selected.
 
 FQL joins the conditions of a group from left to right: `a OR b AND c` means `(a OR b) AND c`, not `a OR (b AND c)` as in SQL. Use parentheses when you mix `AND` and `OR`; the linter warns about it (`mixed-and-or`).
 

@@ -28,6 +28,12 @@ class WhereSelectAliasTest extends TestCase
 
     private const CSV = "id,brand,price\n1,Lelit,5\n2,Hario,7\n3,Hario,2\n4,Bialetti,9\n";
 
+    /** The first row has the field "b", the second has not. */
+    private const JSON_CASE = '{"data":[{"id":1,"brand":"Lelit","b":"keep"},{"id":2,"brand":"Hario"}]}';
+
+    /** A literal key with a dot in the first row. */
+    private const JSON_DOTTED = '{"data":[{"id":1,"brand":"Lelit","b.label":"x"},{"id":2,"brand":"Hario"}]}';
+
     private const ALIAS_ERROR = 'WHERE cannot use "%s": it is a SELECT alias, and WHERE runs before SELECT; '
         . 'repeat its expression in WHERE, or filter by the alias in HAVING';
 
@@ -37,6 +43,8 @@ class WhereSelectAliasTest extends TestCase
     private static string $json;
     private static string $partly;
     private static string $csv;
+    private static string $case;
+    private static string $dotted;
 
     public static function setUpBeforeClass(): void
     {
@@ -45,6 +53,10 @@ class WhereSelectAliasTest extends TestCase
         self::$json = $base . '.json';
         self::$partly = $base . '-partly.json';
         self::$csv = $base . '.csv';
+        self::$case = $base . '-case.json';
+        self::$dotted = $base . '-dotted.json';
+        file_put_contents(self::$case, self::JSON_CASE);
+        file_put_contents(self::$dotted, self::JSON_DOTTED);
         file_put_contents(self::$json, self::JSON);
         file_put_contents(self::$partly, self::JSON_PARTLY);
         file_put_contents(self::$csv, self::CSV);
@@ -55,6 +67,8 @@ class WhereSelectAliasTest extends TestCase
         @unlink(self::$json);
         @unlink(self::$partly);
         @unlink(self::$csv);
+        @unlink(self::$case);
+        @unlink(self::$dotted);
     }
 
     /**
@@ -63,16 +77,22 @@ class WhereSelectAliasTest extends TestCase
     private function fql(string $sql): array
     {
         $sql = str_replace(
-            ['{f}', '{partly}', '{csv}'],
-            ['json(' . self::$json . ').data', 'json(' . self::$partly . ').data', 'csv(' . self::$csv . ')'],
+            ['{f}', '{partly}', '{csv}', '{case}', '{dotted}'],
+            [
+                'json(' . self::$json . ').data',
+                'json(' . self::$partly . ').data',
+                'csv(' . self::$csv . ')',
+                'json(' . self::$case . ').data',
+                'json(' . self::$dotted . ').data',
+            ],
             $sql
         );
         return iterator_to_array(Provider::compile($sql)->toQuery()->execute()->fetchAll(), false);
     }
 
-    private function fluent(): Query
+    private function fluent(?string $file = null): Query
     {
-        return QueryProvider::fromFileQuery('json(' . self::$json . ').data');
+        return QueryProvider::fromFileQuery('json(' . ($file ?? self::$json) . ').data');
     }
 
     /**
@@ -260,5 +280,92 @@ class WhereSelectAliasTest extends TestCase
             [['id' => 2, 'b' => 'hario'], ['id' => 4, 'b' => 'bialetti']],
             $this->fql('SELECT id, LOWER(brand) AS b FROM {f} WHERE price > 6')
         );
+    }
+
+    public function testACaseBranchThatIsNotTakenDoesNotReadTheAlias(): void
+    {
+        // The second row takes ELSE, so it never reads "b", which it does not have.
+        $this->assertSame(
+            [['id' => 1, 'b' => 'lelit'], ['id' => 2, 'b' => 'hario']],
+            $this->fql(
+                'SELECT id, LOWER(brand) AS b FROM {case} WHERE CASE WHEN id = 1 THEN b ELSE "keep" END = "keep"'
+            )
+        );
+        // The same written fluently.
+        $query = $this->fluent(self::$case)->select('id')->select('LOWER(brand)')->as('b')
+            ->where('CASE WHEN id = 1 THEN b ELSE "keep" END', Operator::EQUAL, 'keep');
+        $this->assertSame([['id' => 1, 'b' => 'lelit'], ['id' => 2, 'b' => 'hario']], $this->rows($query));
+    }
+
+    public function testACaseBranchThatIsTakenReadsTheAlias(): void
+    {
+        // The second row takes THEN and reads "b", which it does not have.
+        $this->assertSame(
+            sprintf(self::ALIAS_ERROR, 'b'),
+            $this->aliasError(
+                'SELECT id, LOWER(brand) AS b FROM {case} WHERE CASE WHEN id = 2 THEN b ELSE "keep" END = "keep"'
+            )->getMessage()
+        );
+        // A field of the row with the value null is read as null.
+        $this->assertSame(
+            [['id' => 1, 'b' => 'lelit']],
+            $this->fql('SELECT id, LOWER(brand) AS b FROM {partly} WHERE CASE WHEN id = 1 THEN b ELSE "x" END IS NULL')
+        );
+    }
+
+    public function testFluentWhereOnAnAliasInBackticksIsAnError(): void
+    {
+        $query = $this->fluent()->select('id')->select('LOWER(brand)')->as('b')->where('`b`', Operator::EQUAL, 'lelit');
+        $this->expectException(QueryLogicException::class);
+        $this->expectExceptionMessage(sprintf(self::ALIAS_ERROR, 'b'));
+        $this->rows($query);
+    }
+
+    public function testAnAliasWithADotInBackticksIsOneKey(): void
+    {
+        $this->assertSame(
+            sprintf(self::ALIAS_ERROR, 'b.label'),
+            $this->aliasError('SELECT id, LOWER(brand) AS `b.label` FROM {f} WHERE `b.label` = "lelit"')->getMessage()
+        );
+        $query = $this->fluent()->select('id')->select('LOWER(brand)')->as('`b.label`')
+            ->where('`b.label`', Operator::EQUAL, 'lelit');
+        try {
+            $this->rows($query);
+            $this->fail('Expected QueryLogicException');
+        } catch (QueryLogicException $e) {
+            $this->assertSame(sprintf(self::ALIAS_ERROR, 'b.label'), $e->getMessage());
+        }
+        // A row with that literal key is read; the one without it throws.
+        $this->assertSame(
+            [['id' => 1, 'b.label' => 'lelit']],
+            $this->fql('SELECT id, LOWER(brand) AS `b.label` FROM {dotted} WHERE `b.label` = "x" LIMIT 1')
+        );
+        $this->assertStringStartsWith(
+            'WHERE cannot use "b.label"',
+            $this->aliasError('SELECT id, LOWER(brand) AS `b.label` FROM {dotted} WHERE `b.label` = "x"')->getMessage()
+        );
+    }
+
+    public function testAnOutputPathAliasReadsTheSourcePath(): void
+    {
+        // `AS info.price` writes the path info → price; `WHERE info.price` reads the source path.
+        $query = $this->fluent()->select('id')->select('price')->as('info.price')->where('info.price', Operator::EQUAL, 1);
+        $this->assertSame([['id' => 1, 'info' => ['price' => 5]]], $this->rows($query));
+        $this->assertSame(
+            [['id' => 1, 'info' => ['price' => 5]]],
+            $this->fql('SELECT id, price AS info.price FROM {f} WHERE `info`.`price` = 1')
+        );
+    }
+
+    public function testFluentValueIsAValueAsBefore(): void
+    {
+        // A plain string on the right of a fluent condition is the value, also next to an expression.
+        $query = $this->fluent()->select('id')->select('LOWER(brand)')->as('b')->where('brand', Operator::EQUAL, 'Lelit');
+        $this->assertSame([['id' => 1, 'b' => 'lelit']], $this->rows($query));
+        $query = $this->fluent()->select('id')->select('LOWER(brand)')->as('b')->where('LOWER(brand)', Operator::EQUAL, 'b');
+        $this->assertSame([], $this->rows($query));
+        $query = $this->fluent()->select('id')->select('LOWER(brand)')->as('b')
+            ->where('LOWER(brand)', Operator::EQUAL, 'hario');
+        $this->assertSame([['id' => 2, 'b' => 'hario'], ['id' => 3, 'b' => 'hario']], $this->rows($query));
     }
 }
