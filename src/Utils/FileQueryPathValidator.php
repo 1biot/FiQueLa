@@ -15,9 +15,10 @@ use FQL\Query\FileQuery;
  * opening it would: each `..` after the symlink before it, so with `shortcut` a link to
  * `current/products`, `shortcut/../data.json` is `current/data.json`. The result must
  * lie inside the resolved base path. A file that does not exist yet (an INTO target) is
- * the resolved path of its nearest existing folder and the rest as written; a symlink
- * to a missing file or folder is followed to where it points, since writing through it
- * creates its target.
+ * the resolved path of its nearest existing folder and the rest; when the rest leads
+ * back to existing folders (`missing/../linked`), those are resolved too, so the path
+ * checked and handed to the writer has no symlink left. A symlink to a missing file or
+ * folder is followed to where it points, since writing through it creates its target.
  */
 class FileQueryPathValidator
 {
@@ -127,9 +128,16 @@ class FileQueryPathValidator
             return self::resolveFromNearestExisting($target . $rest, $links + 1);
         }
 
-        return trim($rest, '\\/') === ''
-            ? $resolved
-            : self::normalizePath($resolved . DIRECTORY_SEPARATOR . $rest);
+        if (trim($rest, '\\/') === '') {
+            return $resolved;
+        }
+        $joined = self::normalizePath($resolved . DIRECTORY_SEPARATOR . $rest);
+        // A `..` in the rest can lead back to folders that exist, a symlink among them
+        // (`missing/../linked/out.csv`): resolve the joined path again. It has no `..`
+        // left, so the next pass ends.
+        return preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $rest) === 1
+            ? self::resolveFromNearestExisting($joined, $links + 1)
+            : $joined;
     }
 
     private static function isPathWithinBase(string $path, string $basePath): bool

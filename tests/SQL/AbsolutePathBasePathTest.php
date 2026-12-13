@@ -135,6 +135,44 @@ class AbsolutePathBasePathTest extends TestCase
         }
     }
 
+    public function testNewIntoTargetUnderASymlinkedFolderIsWrittenInItsTarget(): void
+    {
+        // base/linked -> base/real; also reached again after `..` through a folder that does not exist.
+        mkdir($this->base . '/real');
+        symlink($this->base . '/real', $this->base . '/linked');
+        $real = realpath($this->base) . DIRECTORY_SEPARATOR . 'real';
+
+        $cases = [
+            'linked/new/ids.csv' => $real . DIRECTORY_SEPARATOR . 'new' . DIRECTORY_SEPARATOR . 'ids.csv',
+            'missing/../linked/ids.csv' => $real . DIRECTORY_SEPARATOR . 'ids.csv',
+        ];
+        foreach ($cases as $target => $expected) {
+            $sql = sprintf('SELECT id FROM json(products.json) INTO csv(%s)', $target);
+            $query = Provider::compile($sql, $this->base)->toQuery();
+            $into = $query->getInto();
+            $this->assertInstanceOf(FileQuery::class, $into);
+            $this->assertSame($expected, $into->file, $target);
+
+            $query->execute()->into($into);
+            $this->assertSame("id\n1\n2\n", file_get_contents($expected), $target);
+        }
+        $this->assertDirectoryDoesNotExist($this->base . '/missing');
+    }
+
+    public function testIntoThroughDotDotIntoASymlinkOutsideThrows(): void
+    {
+        // missing/.. is the base again, and base/away leads outside.
+        mkdir($this->dir . '/away');
+        symlink($this->dir . '/away', $this->base . '/away');
+        try {
+            Provider::compile('SELECT id FROM json(products.json) INTO csv(missing/../away/ids.csv)', $this->base)
+                ->toQuery();
+            $this->fail('Expected PathOutsideBaseException');
+        } catch (PathOutsideBaseException) {
+            $this->assertFileDoesNotExist($this->dir . '/away/ids.csv');
+        }
+    }
+
     public function testLintReadsAbsolutePathsAgainstTheBase(): void
     {
         $sql = sprintf(

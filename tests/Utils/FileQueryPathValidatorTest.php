@@ -256,6 +256,25 @@ class FileQueryPathValidatorTest extends TestCase
         FileQueryPathValidator::validate(new FileQuery('json(later.csv)'), $this->basePath);
     }
 
+    public function testExistingFoldersReachedAfterDotDotAreResolved(): void
+    {
+        // base/away -> outside; missing/../away is base/away once `..` is done.
+        $outside = $this->basePath . '-outside';
+        mkdir($outside);
+        symlink($outside, $this->basePath . '/away');
+        symlink($this->basePath . '/input', $this->basePath . '/in');
+        try {
+            $this->assertSame(
+                implode(DIRECTORY_SEPARATOR, [realpath($this->basePath), 'input', 'x', 'out.csv']),
+                FileQueryPathValidator::validate(new FileQuery('csv(missing/../in/x/out.csv)'), $this->basePath, false)->file
+            );
+            $this->expectException(PathOutsideBaseException::class);
+            FileQueryPathValidator::validate(new FileQuery('csv(missing/../away/out.csv)'), $this->basePath, false);
+        } finally {
+            $this->removeDirectory($outside);
+        }
+    }
+
     public function testSymlinkLoopIsRefused(): void
     {
         symlink($this->basePath . '/b.csv', $this->basePath . '/a.csv');
