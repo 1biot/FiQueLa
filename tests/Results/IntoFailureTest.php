@@ -5,6 +5,7 @@ namespace Results;
 use FQL\Exception\FileAlreadyExistsException;
 use FQL\Exception\InvalidArgumentException;
 use FQL\Exception\QueryLogicException;
+use FQL\Exception\UnexpectedValueException;
 use FQL\Query\FileQuery;
 use FQL\Results\InMemory;
 use FQL\Sql\Provider;
@@ -31,6 +32,8 @@ class IntoFailureTest extends TestCase
         );
         // The second row has keys that XML writes under the same name.
         file_put_contents($this->dir . '/keys.json', '[{"id":1,"x":1},{"0":"a","field_0":"b"}]');
+        // windows-1250, read without its encoding the second row is not UTF-8.
+        file_put_contents($this->dir . '/cafes.csv', "id,name\n1,Lelit\n2,Caf\xE9\n3,Hario\n");
     }
 
     protected function tearDown(): void
@@ -83,6 +86,41 @@ class IntoFailureTest extends TestCase
         $this->export($corrected);
         $content = (string) file_get_contents($this->dir . '/' . $target);
         $this->assertStringContainsString($written, $content);
+        $this->assertSame([basename($target)], $this->filesIn($this->dir . '/out'));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function jsonFormats(): iterable
+    {
+        yield 'ndjson' => ['ndjson', 'out/cafes.ndjson'];
+        yield 'json' => ['json', 'out/cafes.json'];
+    }
+
+    #[DataProvider('jsonFormats')]
+    public function testARowThatIsNotValidJsonFailsTheWholeExport(string $format, string $target): void
+    {
+        mkdir($this->dir . '/out');
+        try {
+            $this->export(sprintf('SELECT id, name FROM csv(cafes.csv) INTO %s(%s)', $format, $target));
+            $this->fail('Expected UnexpectedValueException');
+        } catch (UnexpectedValueException $e) {
+            $this->assertStringContainsString('Malformed UTF-8', $e->getMessage());
+        }
+        $this->assertFileDoesNotExist($this->dir . '/' . $target);
+        $this->assertSame([], $this->filesIn($this->dir . '/out'));
+
+        // With the encoding of the file every row is written.
+        $this->export(sprintf('SELECT id, name FROM csv(cafes.csv, "windows-1250") INTO %s(%s)', $format, $target));
+        $content = (string) file_get_contents($this->dir . '/' . $target);
+        $rows = $format === 'ndjson'
+            ? array_map(fn (string $line): mixed => json_decode($line, true), explode("\n", trim($content)))
+            : json_decode($content, true);
+        $this->assertSame(
+            [['id' => '1', 'name' => 'Lelit'], ['id' => '2', 'name' => 'Café'], ['id' => '3', 'name' => 'Hario']],
+            $rows
+        );
         $this->assertSame([basename($target)], $this->filesIn($this->dir . '/out'));
     }
 
