@@ -1,5 +1,183 @@
 # Changelog
 
+## [3.11.0]
+
+> Fixes for queries that gave a wrong result without an error, or ran code they should not:
+> the function registry cache is a JSON file that is never run, a SELECT alias in WHERE
+> throws instead of matching nothing, `into()` writes columns with integer keys and refuses
+> XML names that would merge, and a path next to a base path is resolved as the file system
+> resolves it, an absolute one included, and a failed `into()` leaves no file behind. A query
+> that gave the right result before gives the same result, except as described under Changed.
+
+### Changed
+
+- **A SELECT alias in WHERE throws `QueryLogicException`.** WHERE runs before SELECT, so it
+  cannot read a SELECT alias, as in SQL; a bare name in WHERE that was an alias read null,
+  so `SELECT id, LOWER(brand) AS b … WHERE b = "lelit"` silently returned no rows, and
+  `COUNT(*) AS cnt … WHERE cnt > 1` too. Such a name still reads the field of the row with
+  that name, as any column, and a row without the field throws now: `WHERE cannot use "b":
+  it is a SELECT alias, and WHERE runs before SELECT; repeat its expression in WHERE, or
+  filter by the alias in HAVING` (for the alias of an aggregate, or of an expression holding
+  one: `… it is the alias of an aggregate function, which is computed after WHERE; filter by
+  it in HAVING`). HAVING reads aliases, also without GROUP BY. A source column with the same
+  name as an alias is read as before; a source without a fixed set of columns (JSON, XML, …)
+  decides row by row, so the error comes from the first row without the field, when the
+  query runs, and a field with the value `null` counts. The check is made when the name is
+  read, so a CASE branch that is not taken does not throw
+  (`WHERE CASE WHEN id = 1 THEN b ELSE "keep" END = "keep"` on a row without `b` takes
+  ELSE); every argument of a function is read, `IF()`, `IFNULL()` and `COALESCE()`
+  included. The same for the fluent `where('b', …)`, expressions, lists and condition groups;
+  the value of a fluent condition (`where('brand', Operator::EQUAL, 'b')`) is not read as an
+  alias. Names are matched by the key of the row they read, with the rules of field access
+  and output paths: `` `b` `` is the alias `b`, in FQL and in the fluent ``where('`b`', …)``,
+  and `` `b.label` `` is the alias ``AS `b.label` ``. An output path alias (`AS info.price`)
+  is not affected: `WHERE info.price` stays the path of the source. The query keeps WHERE as
+  written; new internal `Conditions\SelectAliasCondition` (a fluent field),
+  `ExpressionCondition::withMissingFieldErrors()` and
+  `ExpressionEvaluator::withMissingFieldErrors()` (an expression).
+- **The function registry cache in the system temp directory moved to a private folder.**
+  Without `FunctionRegistry::setCacheDir()` and with the library folder not writable, the
+  cache went to `sys_get_temp_dir()` itself (`/tmp`, shared by all users on Linux).
+  It goes to `fiquela-<euid>` there now, created with permissions `0700`; an existing one is
+  used only when it is a directory (not a symlink) of the current user that neither group
+  nor others may write, otherwise the registry is built from the neon files every time.
+  A cache folder must be writable itself now: a writable cache file in a read-only folder
+  is no longer used.
+- **`INTO` needs hard links in the target's folder.** The target is created with `link()`
+  from a temporary file in the same folder (see Fixed). Where `link()` is disabled
+  (`disable_functions`) or the file system has no hard links (FAT, exFAT, some network and
+  FUSE file systems), `INTO` throws `UnableOpenFileException` naming `link()` and writes
+  nothing. A `file://` URL is the path PHP opens for it (`file://localhost/data/out.csv` is
+  `/data/out.csv`; one with another host is not written); a target that is a stream
+  (`into('csv("php://output")')`, a stream wrapper such as `s3://`) is written directly, as
+  before: it is refused as existing only when the stream can tell, and a failed export
+  leaves in it what was written.
+- **The function registry cache needs `ext-posix` and is not used on Windows.** Without the
+  owner of the cache file it cannot be trusted, so the registry is built from the neon files
+  in every process there. `ext-posix` (`posix_geteuid()`) is now in `suggest`. Reading the
+  cache loads every function class it lists, to check it.
+- **`Interface\Writer::write()` takes `array<int|string, mixed>`** (it was documented as
+  `array<string, mixed>`): every writer names a column with an integer key by the key as
+  text.
+
+### Fixed
+
+- **The function registry cache ran any file of its name.** The cache was PHP code loaded
+  with `include`, and a file `fiquela-functions.compiled.php` newer than the neon sources
+  was included without a check, so whoever could write to the cache folder (the shared temp
+  directory) ran code in the next process that bootstrapped the registry. The cache is data
+  now: `fiquela-functions.cache.json`, read with `json_decode()` and used only when its
+  version, its source list and its map of upper-cased names to class names, in the order
+  the sources register them, are what the registry writes; anything else means a build from
+  the neon files. The PHP file of 3.10.0
+  and older is never read and can be deleted. A cache file is read only when it is a regular
+  file (not a symlink) owned by the current user that neither group nor others may write,
+  and the file read is the file checked; without `ext-posix` and on Windows, where the owner
+  cannot be checked, there is no cache. Once the file is trusted, every class it lists must
+  be what `register()` accepts under that name (a scalar or an aggregate function, not both,
+  whose `name()` is the name), otherwise the registry is built from the neon files too. The
+  classes are checked and added one by one in the order the sources registered them, so a
+  `name()` that asks the registry (`FunctionRegistry::has('COUNT')`) sees the functions it
+  saw when the neon files were read, and never starts another bootstrap. A class written
+  with a leading backslash (`\App\Fn`) is registered and cached as `App\Fn`. The cache is
+  written to a temporary file in the same folder and renamed over the old one, so no
+  process reads a half-written file and a symlink in its place is replaced instead of
+  written through (it overwrote the file it pointed to).
+- **`into()` dropped columns with integer keys.** It passed only string keys to the writer,
+  so a CSV read with `useHeader: "0"` (keys 0, 1, …) was written as empty rows (`[[], [],
+  …]`). Every column is written now, named by its key as text: JSON and NDJSON write objects
+  with the keys `"0"`, `"1"`, … (not arrays), CSV, XLSX and ODS the header `0,1,…` (text
+  cells in a spreadsheet), and a row with string and integer keys is written whole. The XML
+  writer names the row's columns as elements instead of `<item>` list entries; a name that
+  does not start with a letter or `_` gets the prefix `field_`, so the column `0` is
+  `<field_0>`. Two keys of one element that get the same XML name (`0` and `field_0`,
+  `a b` and `a_b`, attributes too) would read back as one field, so such a row throws
+  `InvalidArgumentException` naming both keys before any of it is written. WHERE, ORDER BY
+  and SELECT read such columns (`` WHERE `2` != "x" ``,
+  `` ORDER BY `3` ``, `` SELECT `1`, `3` ``), now covered by tests.
+- **An absolute path was joined to the base path.** With a base path `/b`,
+  `json(/b/products.json)` was looked up as `/b/b/products.json`: a source inside the base
+  threw `PathNotFoundException`, one outside it was reported as missing instead of outside,
+  lint reported `file-not-found` for both and `file-outside-base` never, and
+  `INTO csv(/elsewhere/out.csv)` was written to `/b/elsewhere/out.csv` without an error,
+  creating the folders on the way. An absolute path is taken as written now and must lie
+  inside the base like a relative one (`PathOutsideBaseException` and `file-outside-base`
+  otherwise); an absolute INTO target inside the base is written where it points. A path
+  written through a symlink of the base, or the base given as one, resolves the same.
+- **`..` after a symlink was removed as text.** With a base path, `..` was taken off the
+  path before it was resolved, so with `shortcut` a link to `current/products`,
+  `shortcut/../data.json` read `data.json` next to `shortcut` instead of
+  `current/data.json`. The file system resolves the path now, each `..` after the symlink
+  before it, for relative and absolute paths, and the result must lie inside the resolved
+  base. A file that does not exist yet (an INTO target) is resolved part by part in the same
+  order, a part that does not exist being a folder the write creates: with `linked` a link
+  to `real/nested`, `missing/../linked/../out.csv` is `real/out.csv` whether or not
+  `missing` exists. The path checked against the base is the path handed to the writer,
+  without symlinks. Paths without a symlink before `..`, and queries without a base path,
+  are unchanged.
+- **INTO wrote through a symlink to a missing file outside the base path.** A target that
+  did not exist was checked as its nearest existing folder, so with base path `/b` and
+  `/b/out.csv` a symlink to `/elsewhere/new.csv`, `INTO csv(out.csv)` passed the check and
+  created `/elsewhere/new.csv`. A symlink to something that does not exist (yet) is
+  followed now, to where writing through it would create the file: outside the base it
+  throws `PathOutsideBaseException`, inside the target is the file it points to. A source
+  that is such a symlink is outside or not found the same way, and a symlink loop is
+  refused as outside.
+- **A failed `into()` left a complete-looking file that blocked the next export.** The writer
+  was closed in a `finally` block, also after an error while reading or writing a row, so
+  the target kept the rows written so far as valid JSON or closed XML, and the corrected
+  query on the same path threw `FileAlreadyExistsException`. The rows go to a hidden
+  temporary file in the target's folder now (`.fiquela-<random>.tmp`), and the target
+  appears only after every row is written and the writer is closed. It is created with
+  `link()`, which in one step refuses a target that exists, so a file another process
+  created meanwhile is never replaced (`FileAlreadyExistsException`). On an error the
+  original exception is passed on, and the temporary file and the folders this export
+  created (when empty) are removed. Rows still stream to the file, and an existing target
+  is still refused before anything is written. The target's path is resolved as the file
+  system resolves it, each `..` after the part before it, and the temporary file, the
+  folders and the target are made there (`missing/../existing/out.csv` is
+  `existing/out.csv`); the folders are created one by one, and only those this export
+  created are removed. The file query `into()` returns names the file written: the target
+  as given, or the path of the file written when the target has a `..` or is a `file://`
+  URL. A target that names a folder (`out.csv/`, `exports/..`) throws
+  `UnableOpenFileException` before anything is written, and an error names the target, not
+  the temporary file.
+- **The JSON, NDJSON, CSV, XLSX and ODS writers left out what they could not write.** The
+  NDJSON writer skipped a row `json_encode()` could not encode (invalid UTF-8) and ignored
+  a failed or partial `fwrite()`, so an export with such a row in the middle succeeded
+  without it; a target it could not open was written as nothing, without an error. The
+  JSON writer wrote nothing when the rows could not be encoded. Both throw now:
+  `UnexpectedValueException` with the JSON error for a row that is not valid JSON (NDJSON
+  names the row), and
+  `UnableOpenFileException` for a target that cannot be opened or data not written whole,
+  so the export fails and leaves no file. A nested value whose JSON fails (`INF`, text that
+  is not UTF-8) was an empty cell in CSV, `FALSE` in XLSX and `TRUE` in ODS, and text that
+  is not UTF-8 an empty cell in XLSX and ODS; these writers throw
+  `UnexpectedValueException` now, naming the row and the column.
+- **The CSV, XML, XLSX and ODS writers wrote what fit on a full disk, without an error.**
+  `\XMLWriter::openUri()` does not report a failed write, so the XML writer left a file cut
+  short, and `into()` created the target from it. It writes the XML with `fwrite()` now, in
+  parts of about 64 KB and the rest on `close()`, and a part not written whole throws
+  `UnableOpenFileException` (so does every later write and the close: the file is
+  incomplete). A target it cannot open throws `UnableOpenFileException` (it was a PHP
+  `Error`), and `close()` closes the file (it stayed open until the writer was destroyed).
+  OpenSpout copies the finished XLSX or ODS archive into the file without checking the
+  copy, so a full disk left the file empty or cut short; `close()` checks that the file
+  opens as a consistent ZIP archive now and throws `UnableOpenFileException` otherwise. The
+  CSV writer took a last row written in part as written; it collects the rows in memory
+  and writes them as the XML writer does now (the file is the same, written faster).
+- **The XML writer wrote files that are not XML.** Text and attribute values went to the
+  file as they were, so a value that was not valid UTF-8 (a windows-1250 CSV read without
+  its encoding), or held a control character other than tab, line feed and carriage return,
+  U+FFFE or U+FFFF, gave a file no XML parser reads; an object that could not be written as
+  JSON was written as empty text. Such a row throws `UnexpectedValueException` now, naming
+  the element or attribute (and the character), before any of it is written, and the
+  export leaves no file. Each value is turned into text once, and the text that was
+  checked is the text written (a `Stringable` is called once); the row itself is only read.
+- **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
+  `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
+  drive letter upper-cased.
+
 ## [3.10.0]
 
 > JOIN ON takes a whole condition as WHERE does: the sides of `=` in either order, any

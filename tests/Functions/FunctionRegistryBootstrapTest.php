@@ -43,11 +43,14 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     private function cacheFile(): string
     {
-        return $this->tmpDir . '/fiquela-functions.compiled.php';
+        return $this->tmpDir . '/fiquela-functions.cache.json';
     }
 
     public function testRegisterInBootstrapWorksInEveryProcess(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         for ($process = 1; $process <= 3; $process++) {
             $this->newProcess();
             FunctionRegistry::register(BootstrapTestSlug::class);
@@ -86,6 +89,9 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     public function testLoadConfigFunctionsAreCached(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         $neon = $this->tmpDir . '/custom.neon';
         file_put_contents($neon, "scalar:\n    - " . BootstrapTestSlug::class . "\n");
         FunctionRegistry::loadConfig($neon);
@@ -99,13 +105,17 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     public function testCacheWithRuntimeRegistrationFromOlderVersionIsRebuilt(): void
     {
-        // A 3.4.0 cache: no version key and a user function in the map.
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
+        // A cache as 3.4.0 wrote it: no version key and a user function in the map.
         FunctionRegistry::getScalar('LOWER');
-        $payload = include $this->cacheFile();
+        $payload = json_decode((string) file_get_contents($this->cacheFile()), true);
         $this->assertIsArray($payload);
         unset($payload['version']);
-        $payload['scalar']['BOOTSTRAP_SLUG'] = BootstrapTestSlug::class;
-        file_put_contents($this->cacheFile(), "<?php\n\nreturn " . var_export($payload, true) . ";\n");
+        $payload['functions']['BOOTSTRAP_SLUG'] = BootstrapTestSlug::class;
+        file_put_contents($this->cacheFile(), json_encode($payload));
+        touch($this->cacheFile(), time() + 3600);
 
         $this->newProcess();
         FunctionRegistry::register(BootstrapTestSlug::class);

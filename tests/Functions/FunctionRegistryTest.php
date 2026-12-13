@@ -14,7 +14,7 @@ use PHPUnit\Framework\TestCase;
  *
  * Every test resets the registry so assertions run against a clean slate.
  * `setCacheDir()` is pointed at a unique temp directory per test to keep
- * cached `.compiled.php` files from leaking into the shared library dir.
+ * cached `.cache.json` files from leaking into the shared library dir.
  */
 final class FunctionRegistryTest extends TestCase
 {
@@ -146,8 +146,11 @@ final class FunctionRegistryTest extends TestCase
 
     public function testCacheFileIsWrittenAndReused(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         FunctionRegistry::getScalar('LOWER'); // force bootstrap
-        $cacheFile = $this->tmpDir . '/fiquela-functions.compiled.php';
+        $cacheFile = $this->tmpDir . '/fiquela-functions.cache.json';
         $this->assertFileExists($cacheFile);
 
         // Reset in-memory, but leave the on-disk cache — next bootstrap must

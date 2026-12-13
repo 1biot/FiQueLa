@@ -11,6 +11,8 @@ CLAUDE.md
 AGENTS.md
 examples/test.php
 
-# Runtime-generated FunctionRegistry cache (neon → PHP map).
+# Runtime-generated FunctionRegistry cache (neon → JSON map; the PHP file of 3.10.0 and older).
+fiquela-functions.cache.json
+src/Functions/fiquela-functions.cache.json
 fiquela-functions.compiled.php
 src/Functions/fiquela-functions.compiled.php

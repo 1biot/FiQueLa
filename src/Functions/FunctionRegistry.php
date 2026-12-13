@@ -11,7 +11,7 @@ use Nette\Neon\Neon;
  * Global static registry of FQL functions (scalar + aggregate).
  *
  * Loads the built-in list from `src/Functions/functions.neon` on first use,
- * optionally caches the resolved `name → class-string` map into a PHP file
+ * optionally caches the resolved `name → class-string` map into a JSON file
  * for fast subsequent bootstraps. Users may register/unregister/override
  * functions at runtime and load additional neon configs.
  *
@@ -22,11 +22,34 @@ use Nette\Neon\Neon;
  * {@see FunctionRegistrationException}. Use {@see override()} to explicitly
  * replace an existing entry.
  *
- * Cache resolution (by priority):
+ * Cache resolution (by priority), the first writable folder wins. There is no
+ * cache at all without `ext-posix` and on Windows, where the owner of a cache
+ * file cannot be checked: the registry is built from the neon sources then.
  *  1. `setCacheDir($dir)` — explicit user location
- *  2. library root (`__DIR__`) if writable
- *  3. `sys_get_temp_dir()`
+ *  2. library root (`__DIR__`)
+ *  3. `fiquela-<euid>` in `sys_get_temp_dir()`, a folder of the current
+ *     user with permissions `0700`. It is created when missing; an existing
+ *     one is used only when it is a directory (not a symlink) owned by the
+ *     current user that neither group nor others may write.
  *  4. no cache — parse neon every bootstrap
+ *
+ * The cache is data, never code: `fiquela-functions.cache.json` holds the
+ * version, the source list and one map of upper-cased names to class names in
+ * the order the sources register them, and is read with `json_decode()`. It is
+ * read only when it is a regular file (not a symlink) owned by the current
+ * user that neither group nor others may write, and used only when its version
+ * and sources match and every class is what {@see register()} accepts under
+ * its name: a scalar or an aggregate function (the kind comes from the class)
+ * whose `name()` is that name. The classes are checked after the file is
+ * trusted, since that loads them, and added to the registry one by one in that
+ * order, as the neon files add them, so a `name()` that asks the registry
+ * (`has('COUNT')`) sees the same functions in both cases and never starts
+ * another bootstrap. Anything else, a file of the PHP format of 3.10.0 and
+ * older (`fiquela-functions.compiled.php`, never read) included, means the
+ * registry is built from the neon sources. The cache is written to a temporary
+ * file in the same folder and renamed over the old one, so no process reads a
+ * half-written file and a symlink in its place is replaced, not written
+ * through.
  *
  * `loadConfig($path)` appends the given neon file as an additional source;
  * the cache key incorporates the source list + mtimes for invalidation.
@@ -39,14 +62,23 @@ use Nette\Neon\Neon;
  */
 final class FunctionRegistry
 {
-    private const CACHE_FILENAME = 'fiquela-functions.compiled.php';
+    private const CACHE_FILENAME = 'fiquela-functions.cache.json';
 
     /**
      * Bumped when the cache content changes meaning. Version 2: the cache no
-     * longer contains runtime registrations; files written before (without
-     * the version) may hold user classes and are rebuilt.
+     * longer contains runtime registrations. Version 3: JSON instead of PHP
+     * code, in a file of another name. Version 4: one map of every function in
+     * the order the sources register them, instead of a scalar and an
+     * aggregate map.
      */
-    private const CACHE_VERSION = 2;
+    private const CACHE_VERSION = 4;
+
+    /** A larger file is not a cache this registry wrote. */
+    private const CACHE_MAX_BYTES = 1048576;
+
+    /** A class name as PHP writes it, without the leading backslash. */
+    private const CLASS_NAME_PATTERN =
+        '/^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*$/';
 
     /** @var array<string, class-string<ScalarFunction>>|null */
     private static ?array $scalar = null;
@@ -225,26 +257,30 @@ final class FunctionRegistry
         $cacheFile = self::cacheFilePath();
         if ($cacheFile !== null && self::isCacheFresh($cacheFile, $sources)) {
             $cached = self::loadCache($cacheFile);
-            if ($cached !== null) {
-                self::$scalar = $cached['scalar'];
-                self::$aggregate = $cached['aggregate'];
+            if ($cached !== null && self::adoptCache($cached)) {
                 return;
             }
         }
 
         self::$scalar = [];
         self::$aggregate = [];
+        $registered = [];
         foreach ($sources as $path) {
-            self::loadSource($path);
+            $registered += self::loadSource($path);
         }
-        self::writeCache();
+        if ($cacheFile !== null) {
+            self::writeCache($cacheFile, $registered);
+        }
     }
 
     /**
      * @param class-string $class
+     * @return string the name it is registered under
      */
-    private static function registerInternal(string $class, bool $override): void
+    private static function registerInternal(string $class, bool $override): string
     {
+        // `\App\Fn` and `App\Fn` are one class; the registry and its cache keep the latter.
+        $class = ltrim($class, '\\');
         if (!class_exists($class)) {
             throw new FunctionRegistrationException(
                 sprintf('Function class "%s" does not exist', $class)
@@ -296,6 +332,7 @@ final class FunctionRegistry
             /** @var class-string<AggregateFunction> $class */
             self::$aggregate[$name] = $class;
         }
+        return $name;
     }
 
     /**
@@ -311,7 +348,12 @@ final class FunctionRegistry
         return __DIR__ . '/functions.neon';
     }
 
-    private static function loadSource(string $path): void
+    /**
+     * Registers the functions of a neon file, scalars then aggregates.
+     *
+     * @return array<string, class-string> the functions registered, in order
+     */
+    private static function loadSource(string $path): array
     {
         if (!is_file($path) || !is_readable($path)) {
             throw new FunctionRegistrationException(
@@ -342,6 +384,7 @@ final class FunctionRegistry
             );
         }
 
+        $registered = [];
         foreach ($decoded['scalar'] ?? [] as $class) {
             if (!is_string($class)) {
                 throw new FunctionRegistrationException(
@@ -349,7 +392,8 @@ final class FunctionRegistry
                 );
             }
             /** @var class-string $class */
-            self::registerInternal($class, override: false);
+            $class = ltrim($class, '\\');
+            $registered[self::registerInternal($class, override: false)] = $class;
         }
         foreach ($decoded['aggregate'] ?? [] as $class) {
             if (!is_string($class)) {
@@ -358,28 +402,129 @@ final class FunctionRegistry
                 );
             }
             /** @var class-string $class */
-            self::registerInternal($class, override: false);
+            $class = ltrim($class, '\\');
+            $registered[self::registerInternal($class, override: false)] = $class;
         }
+        return $registered;
     }
 
     private static function cacheFilePath(): ?string
     {
+        // Without the owner of the file the cache cannot be trusted: no cache.
+        if (self::effectiveUid() === null) {
+            return null;
+        }
+
         $candidates = [];
         if (self::$cacheDir !== null) {
             $candidates[] = rtrim(self::$cacheDir, '/\\');
         }
         $candidates[] = __DIR__;
-        $candidates[] = rtrim(sys_get_temp_dir(), '/\\');
 
         foreach ($candidates as $dir) {
-            if (!is_dir($dir)) {
-                continue;
-            }
-            if (is_writable($dir) || is_writable($dir . DIRECTORY_SEPARATOR . self::CACHE_FILENAME)) {
+            // The cache is written next to the old one and renamed over it,
+            // so the folder itself has to be writable.
+            if (is_dir($dir) && is_writable($dir)) {
                 return $dir . DIRECTORY_SEPARATOR . self::CACHE_FILENAME;
             }
         }
-        return null;
+
+        $tempDir = self::userTempDir(sys_get_temp_dir());
+        return $tempDir === null ? null : $tempDir . DIRECTORY_SEPARATOR . self::CACHE_FILENAME;
+    }
+
+    /**
+     * The effective user id of the process, or `null` when it cannot be
+     * known: without `ext-posix`, and on Windows (`fileowner()` returns 0
+     * there). `getmyuid()` is not used, it returns the owner of the script.
+     */
+    private static function effectiveUid(): ?int
+    {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            return null;
+        }
+        return posix_geteuid();
+    }
+
+    /**
+     * The private cache folder of the current user in `$baseDir`
+     * (`fiquela-<euid>`, created with permissions `0700`), or `null` when it
+     * cannot be created, is not a directory (a symlink included), belongs to
+     * another user or may be written by group or others. Another user who
+     * creates the folder first only disables the cache.
+     */
+    private static function userTempDir(string $baseDir): ?string
+    {
+        $uid = self::effectiveUid();
+        if ($uid === null) {
+            return null;
+        }
+
+        $dir = rtrim($baseDir, '/\\') . DIRECTORY_SEPARATOR . 'fiquela-' . $uid;
+        if (@mkdir($dir, 0700)) {
+            // mkdir() applies the umask; make sure of the permissions.
+            @chmod($dir, 0700);
+        }
+
+        clearstatcache(true, $dir);
+        $stat = @lstat($dir);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0040000) {
+            return null;
+        }
+        if ($stat['uid'] !== $uid || ($stat['mode'] & 0022) !== 0) {
+            return null;
+        }
+        return $dir;
+    }
+
+    /**
+     * The `lstat()` of a cache file that may be read, or `null`: a regular
+     * file, not a symlink, owned by the current user, that neither group nor
+     * others may write. Never without the effective user id (no `ext-posix`,
+     * Windows).
+     *
+     * @return array<int|string, int>|null
+     */
+    private static function trustedCacheStat(string $cacheFile): ?array
+    {
+        $uid = self::effectiveUid();
+        if ($uid === null) {
+            return null;
+        }
+        clearstatcache(true, $cacheFile);
+        $stat = @lstat($cacheFile);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+            return null;
+        }
+        return ($stat['mode'] & 0022) === 0 && $stat['uid'] === $uid ? $stat : null;
+    }
+
+    /**
+     * The content of a trusted cache file ({@see trustedCacheStat()}), or
+     * `null`. The file read is the file checked: when the name is replaced
+     * between the check and `fopen()`, the opened file is another one and is
+     * not read.
+     */
+    private static function readCacheFile(string $cacheFile): ?string
+    {
+        $checked = self::trustedCacheStat($cacheFile);
+        if ($checked === null) {
+            return null;
+        }
+        $handle = @fopen($cacheFile, 'rb');
+        if ($handle === false) {
+            return null;
+        }
+        try {
+            $opened = fstat($handle);
+            if ($opened === false || $opened['dev'] !== $checked['dev'] || $opened['ino'] !== $checked['ino']) {
+                return null;
+            }
+            $content = stream_get_contents($handle, self::CACHE_MAX_BYTES + 1);
+        } finally {
+            fclose($handle);
+        }
+        return is_string($content) && strlen($content) <= self::CACHE_MAX_BYTES ? $content : null;
     }
 
     /**
@@ -407,52 +552,161 @@ final class FunctionRegistry
     }
 
     /**
-     * @return array{scalar: array<string, class-string<ScalarFunction>>,
-     *               aggregate: array<string, class-string<AggregateFunction>>,
-     *               sources: string[], version: int}|null
+     * The function map of a cache file, or `null` when it is not trusted, not
+     * JSON, of another version or source list, or its map is not a map of
+     * upper-cased names to class names. No class is loaded here:
+     * {@see adoptCache()} checks them.
+     *
+     * @return array<string, string>|null
      */
     private static function loadCache(string $cacheFile): ?array
     {
-        /** @var mixed $payload */
-        $payload = @include $cacheFile;
-        if (!is_array($payload) || !isset($payload['scalar'], $payload['aggregate'])) {
+        $content = self::readCacheFile($cacheFile);
+        if ($content === null) {
             return null;
         }
-        if (($payload['version'] ?? null) !== self::CACHE_VERSION) {
+        try {
+            /** @var mixed $payload */
+            $payload = json_decode($content, true, 4, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
             return null;
         }
-        // Verify cached source list still matches what we expect; if user
-        // loaded additional configs since the cache was written, fall back
-        // to full rebuild.
-        $cachedSources = $payload['sources'] ?? [];
-        if (!is_array($cachedSources) || $cachedSources !== self::allSources()) {
+        if (!is_array($payload) || ($payload['version'] ?? null) !== self::CACHE_VERSION) {
             return null;
         }
-        /** @var array{scalar: array<string, class-string<ScalarFunction>>, aggregate: array<string, class-string<AggregateFunction>>, sources: string[], version: int} $payload */
-        return $payload;
+        // The source list includes the loadConfig() files: a cache written
+        // for another list is rebuilt.
+        if (($payload['sources'] ?? null) !== self::allSources()) {
+            return null;
+        }
+        return self::cachedMap($payload['functions'] ?? null);
     }
 
     /**
-     * Writes the registry as built from the sources. Called only right after
-     * the bootstrap, before any runtime register / override / unregister.
+     * Takes the functions of a trusted cache into the registry one by one, in
+     * the order the cache lists them, which is the order the sources register
+     * them; each class is checked with {@see cachedKind()} first. Meanwhile
+     * the registry holds the functions taken so far, as it holds the functions
+     * registered so far while the neon files are read: a `name()` that asks
+     * the registry (`has('COUNT')`) sees the same functions as then, and never
+     * starts another bootstrap. False at the first class that fails; the
+     * caller then builds the registry from the neon files.
+     *
+     * @param array<string, string> $functions
      */
-    private static function writeCache(): void
+    private static function adoptCache(array $functions): bool
     {
-        $path = self::cacheFilePath();
-        if ($path === null) {
-            return;
+        self::$scalar = [];
+        self::$aggregate = [];
+        foreach ($functions as $name => $class) {
+            $kind = self::cachedKind($name, $class);
+            if ($kind === ScalarFunction::class) {
+                /** @var class-string<ScalarFunction> $class */
+                self::$scalar[$name] = $class;
+            } elseif ($kind === AggregateFunction::class) {
+                /** @var class-string<AggregateFunction> $class */
+                self::$aggregate[$name] = $class;
+            } else {
+                return false;
+            }
         }
-        if (self::$scalar === null || self::$aggregate === null) {
+        return true;
+    }
+
+    /**
+     * The kind of a class of the cache, as {@see register()} decides it, or
+     * `null` when register() would not accept the class under that name: an
+     * existing class that implements one of the two function interfaces, not
+     * both, and whose `name()` is the name.
+     *
+     * @return class-string<ScalarFunction>|class-string<AggregateFunction>|null
+     */
+    private static function cachedKind(string $name, string $class): ?string
+    {
+        try {
+            $interfaces = class_exists($class) ? class_implements($class) : false;
+            if ($interfaces === false) {
+                return null;
+            }
+            $isScalar = isset($interfaces[ScalarFunction::class]);
+            if ($isScalar === isset($interfaces[AggregateFunction::class])) {
+                return null;
+            }
+            /** @var class-string<ScalarFunction|AggregateFunction> $class */
+            if (strtoupper($class::name()) !== $name) {
+                return null;
+            }
+            return $isScalar ? ScalarFunction::class : AggregateFunction::class;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * The function map of the cache, or `null` unless every key is an
+     * upper-cased name and every value a class name.
+     *
+     * @return array<string, string>|null
+     */
+    private static function cachedMap(mixed $map): ?array
+    {
+        if (!is_array($map)) {
+            return null;
+        }
+        foreach ($map as $name => $class) {
+            if (
+                !is_string($name)
+                || $name === ''
+                || $name !== strtoupper($name)
+                || !is_string($class)
+                || preg_match(self::CLASS_NAME_PATTERN, $class) !== 1
+            ) {
+                return null;
+            }
+        }
+        /** @var array<string, string> $map */
+        return $map;
+    }
+
+    /**
+     * Writes the functions the sources registered, in the order they did.
+     * Called only right after the bootstrap, before any runtime register /
+     * override / unregister.
+     *
+     * The content goes to a new temporary file in the same folder, which is
+     * then renamed over the cache file: a process that reads the cache reads
+     * either the old file or the whole new one, and a symlink in its place is
+     * replaced instead of written through. Nothing is written when the
+     * content cannot be JSON (a source path that is not UTF-8).
+     *
+     * @param array<string, class-string> $functions
+     */
+    private static function writeCache(string $path, array $functions): void
+    {
+        $payload = [
+            'version' => self::CACHE_VERSION,
+            'sources' => self::allSources(),
+            'functions' => $functions,
+        ];
+        try {
+            $content = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT) . "\n";
+        } catch (\JsonException) {
             return;
         }
 
-        $payload = [
-            'version' => self::CACHE_VERSION,
-            'scalar' => self::$scalar,
-            'aggregate' => self::$aggregate,
-            'sources' => self::allSources(),
-        ];
-        $content = "<?php\n\nreturn " . var_export($payload, true) . ";\n";
-        @file_put_contents($path, $content, LOCK_EX);
+        $tmpPath = sprintf('%s.%s.tmp', $path, bin2hex(random_bytes(8)));
+        // Mode "x" creates the file and fails when anything (a symlink too)
+        // already exists under the name.
+        $handle = @fopen($tmpPath, 'x');
+        if ($handle === false) {
+            return;
+        }
+        $written = @fwrite($handle, $content);
+        fclose($handle);
+        // Never writable by group or others, otherwise the next bootstrap
+        // would refuse the file.
+        if ($written !== strlen($content) || !@chmod($tmpPath, 0644 & ~umask()) || !@rename($tmpPath, $path)) {
+            @unlink($tmpPath);
+        }
     }
 }

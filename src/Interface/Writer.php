@@ -7,9 +7,10 @@ use FQL\Query\FileQuery;
 interface Writer
 {
     /**
-     * Write a single row.
+     * Write a single row. A column with an integer key (a CSV read with
+     * `useHeader: "0"`) is named by the key as text: `0`, `1`, …
      *
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
      */
     public function write(array $row): void;
 

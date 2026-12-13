@@ -46,9 +46,36 @@ final class ExpressionEvaluator
     /** @var array<int, mixed> Memoised subquery results keyed by `spl_object_id($node)`. */
     private array $subQueryCache = [];
 
+    /**
+     * Column names (as written) that must not read null for a missing field, see
+     * {@see withMissingFieldErrors()}.
+     *
+     * @var array<string, array{string, string}> name => [key of the row, message]
+     */
+    private array $missingFieldErrors = [];
+
     public function __construct(
         private readonly FunctionInvoker $functions = new FunctionInvoker()
     ) {
+    }
+
+    /**
+     * A copy of the evaluator that throws {@see Exception\QueryLogicException} with the
+     * given message when an expression reads one of the given column names and the row
+     * has no field with the given key, instead of reading null. The check is made when
+     * the column is read, so a CASE branch that is not taken reads nothing. A field
+     * with the value null is read as null. WHERE uses it for the names of SELECT
+     * aliases, which WHERE cannot read.
+     *
+     * @param array<string, array{string, string}> $errors column name as written in
+     *        the expression => [the key of the row it reads, the message]
+     * @internal
+     */
+    public function withMissingFieldErrors(array $errors): self
+    {
+        $copy = clone $this;
+        $copy->missingFieldErrors = $errors;
+        return $copy;
     }
 
     /**
@@ -137,6 +164,12 @@ final class ExpressionEvaluator
     {
         if ($this->isQuoted($node->name)) {
             return Enum\Type::matchByString($node->name);
+        }
+        if (isset($this->missingFieldErrors[$node->name])) {
+            [$key, $message] = $this->missingFieldErrors[$node->name];
+            if (!array_key_exists($key, $item)) {
+                throw new Exception\QueryLogicException($message);
+            }
         }
         $fromItem = $this->accessNestedValue($item, $node->name, false);
         if ($fromItem !== null) {

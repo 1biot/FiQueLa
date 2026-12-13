@@ -11,11 +11,29 @@ use FQL\Query\FileQuery;
  * dependency-free so the hot-path row emission stays as close to bare-metal
  * PHP as possible. Encoding, delimiter, enclosure and BOM emission are all
  * controlled via FileQuery parameters.
+ *
+ * Rows are formatted into memory and written to the file with `fwrite()` in parts of
+ * about 64 KB and the rest on {@see close()}. A part not written whole, as on a full
+ * disk, throws {@see Exception\UnableOpenFileException}, and so does every later write
+ * and the close (the file is incomplete); {@see close()} closes the file either way. A
+ * nested value that cannot be written as JSON throws
+ * {@see Exception\UnexpectedValueException}.
  */
 class CsvWriter implements Writer
 {
-    /** @var resource */
+    /** Bytes of CSV collected before they are written to the file. */
+    private const WRITE_SIZE = 65536;
+
+    /** @var resource|null the file, until {@see close()} */
     private $handle;
+
+    /** @var resource rows formatted and not written to the file yet */
+    private $buffer;
+
+    /** Why an earlier write failed; every later write fails too. */
+    private ?string $failure = null;
+
+    private int $rows = 0;
 
     private readonly string $delimiter;
     private readonly string $enclosure;
@@ -53,40 +71,84 @@ class CsvWriter implements Writer
             );
         }
         $this->handle = $handle;
+        $this->buffer = fopen('php://memory', 'w+') ?: throw new Exception\UnableOpenFileException(
+            'Unable to open a memory buffer for the CSV rows.'
+        );
 
         if ($this->emitBom && $this->targetEncoding === null) {
             // UTF-8 BOM — opt-in only; prior library behaviour did not emit one.
-            fwrite($this->handle, "\xEF\xBB\xBF");
+            fwrite($this->buffer, "\xEF\xBB\xBF");
         }
     }
 
     /**
-     * @param array<string, mixed> $row
+     * @param array<int|string, mixed> $row
+     * @throws Exception\UnexpectedValueException when a nested value cannot be written as JSON
+     * @throws Exception\UnableOpenFileException when the CSV is not written to the file whole
      */
     public function write(array $row): void
     {
+        if ($this->handle === null) {
+            throw new Exception\UnableOpenFileException(
+                sprintf('Cannot write CSV to "%s": the writer is closed.', $this->file())
+            );
+        }
+        if ($this->failure !== null) {
+            throw new Exception\UnableOpenFileException($this->failure);
+        }
+        $this->rows++;
+
+        $ordered = [];
+        foreach ($this->headers ?? array_map('strval', array_keys($row)) as $header) {
+            $value = $row[$header] ?? null;
+            if (is_scalar($value) || $value === null) {
+                $ordered[] = $value;
+                continue;
+            }
+            $json = json_encode($value, JSON_UNESCAPED_UNICODE);
+            if ($json === false) {
+                throw new Exception\UnexpectedValueException(sprintf(
+                    'Cannot write row %d as CSV: the value of "%s" cannot be written as JSON: %s',
+                    $this->rows,
+                    $header,
+                    json_last_error_msg()
+                ));
+            }
+            $ordered[] = $json;
+        }
+
         $headers = $this->headers;
         if ($headers === null) {
-            $headers = array_keys($row);
+            // An integer key (a CSV read with useHeader: "0") is the header "0", "1", …
+            $headers = array_map('strval', array_keys($row));
             $this->headers = $headers;
             $this->writeRow($headers);
         }
 
-        $ordered = [];
-        foreach ($headers as $header) {
-            $value = $row[$header] ?? null;
-            $ordered[] = is_scalar($value) || $value === null
-                ? $value
-                : json_encode($value, JSON_UNESCAPED_UNICODE);
-        }
-
         $this->writeRow($ordered);
+        if (ftell($this->buffer) >= self::WRITE_SIZE) {
+            $this->writeBuffer(sprintf('at row %d', $this->rows));
+        }
     }
 
+    /**
+     * Writes the rest and closes the file; the file is closed also when the rest cannot
+     * be written. A second call does nothing.
+     *
+     * @throws Exception\UnableOpenFileException when the rest is not written whole
+     */
     public function close(): void
     {
-        if (is_resource($this->handle)) {
-            fclose($this->handle);
+        $handle = $this->handle;
+        if ($handle === null) {
+            return;
+        }
+        try {
+            $this->writeBuffer('at the end of the file');
+        } finally {
+            fclose($handle);
+            fclose($this->buffer);
+            $this->handle = null;
         }
     }
 
@@ -128,9 +190,38 @@ class CsvWriter implements Writer
             }
         }
 
-        if (fputcsv($this->handle, $cells, $this->delimiter, $this->enclosure, '') === false) {
+        if (fputcsv($this->buffer, $cells, $this->delimiter, $this->enclosure, '') === false) {
             throw new Exception\UnableOpenFileException('Failed to write CSV row.');
         }
+    }
+
+    /**
+     * Writes the rows collected so far to the file, whole, or throws.
+     *
+     * @param string $where where in the file the rows end, for the message
+     * @throws Exception\UnableOpenFileException
+     */
+    private function writeBuffer(string $where): void
+    {
+        if ($this->failure !== null) {
+            throw new Exception\UnableOpenFileException($this->failure);
+        }
+        $csv = (string) stream_get_contents($this->buffer, -1, 0);
+        ftruncate($this->buffer, 0);
+        rewind($this->buffer);
+        if ($csv !== '' && $this->handle !== null && @fwrite($this->handle, $csv) !== strlen($csv)) {
+            $this->failure = sprintf(
+                'Failed to write CSV to "%s" %s; the file is incomplete.',
+                $this->file(),
+                $where
+            );
+            throw new Exception\UnableOpenFileException($this->failure);
+        }
+    }
+
+    private function file(): string
+    {
+        return $this->fileQuery->file ?? 'php://memory';
     }
 
     /**

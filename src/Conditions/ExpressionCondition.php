@@ -43,6 +43,25 @@ final class ExpressionCondition extends Condition
     }
 
     /**
+     * The same condition, evaluated with {@see ExpressionEvaluator::withMissingFieldErrors()}:
+     * reading one of the given column names for a row without the field throws.
+     *
+     * @param array<string, array{string, string}> $errors column name as written =>
+     *        [the key of the row it reads, the message]
+     * @internal
+     */
+    public function withMissingFieldErrors(array $errors): self
+    {
+        return new self(
+            $this->logicalOperator,
+            $this->left,
+            $this->operator,
+            $this->right,
+            $this->evaluator->withMissingFieldErrors($errors)
+        );
+    }
+
+    /**
      * @inheritDoc
      */
     public function evaluate(array $item, bool $nestingValues): bool

@@ -5,7 +5,7 @@
 # (the latter is renamed to AggregateFunction at the end of this refactor).
 #
 # The runtime caches the resolved name -> class map to
-# `fiquela-functions.compiled.php`. Contributors adding a new function need to:
+# `fiquela-functions.cache.json`. Contributors adding a new function need to:
 #   1. Write the class (implements ScalarFunction / AggregateFunction).
 #   2. Add the FQCN under the matching section here.
 # The cache regenerates automatically on the next test run / request.
