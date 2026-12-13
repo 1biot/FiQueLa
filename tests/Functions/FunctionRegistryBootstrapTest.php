@@ -113,7 +113,7 @@ final class FunctionRegistryBootstrapTest extends TestCase
         $payload = json_decode((string) file_get_contents($this->cacheFile()), true);
         $this->assertIsArray($payload);
         unset($payload['version']);
-        $payload['scalar']['BOOTSTRAP_SLUG'] = BootstrapTestSlug::class;
+        $payload['functions']['BOOTSTRAP_SLUG'] = BootstrapTestSlug::class;
         file_put_contents($this->cacheFile(), json_encode($payload));
         touch($this->cacheFile(), time() + 3600);
 

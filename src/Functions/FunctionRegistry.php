@@ -34,21 +34,22 @@ use Nette\Neon\Neon;
  *  4. no cache — parse neon every bootstrap
  *
  * The cache is data, never code: `fiquela-functions.cache.json` holds the
- * version, the source list and the two maps, and is read with `json_decode()`.
- * It is read only when it is a regular file (not a symlink) owned by the
- * current user that neither group nor others may write, and used only when its
- * version and sources match, both maps are maps of upper-cased names to class
- * names, and every class is a function of its kind with the name it is
- * registered under, as {@see register()} requires (checked after the file is
- * trusted, since it loads the classes, and added to the registry one by one as
- * the neon files are, so a `name()` that asks the registry gets an answer
- * instead of starting another bootstrap). Anything else, a file of the PHP
- * format of 3.10.0 and older (`fiquela-functions.compiled.php`, never read)
- * included, means the registry is built from the neon sources. The cache is
- * written to a
- * temporary file in the same folder and renamed over the old one, so no
- * process reads a half-written file and a symlink in its place is replaced,
- * not written through.
+ * version, the source list and one map of upper-cased names to class names in
+ * the order the sources register them, and is read with `json_decode()`. It is
+ * read only when it is a regular file (not a symlink) owned by the current
+ * user that neither group nor others may write, and used only when its version
+ * and sources match and every class is what {@see register()} accepts under
+ * its name: a scalar or an aggregate function (the kind comes from the class)
+ * whose `name()` is that name. The classes are checked after the file is
+ * trusted, since that loads them, and added to the registry one by one in that
+ * order, as the neon files add them, so a `name()` that asks the registry
+ * (`has('COUNT')`) sees the same functions in both cases and never starts
+ * another bootstrap. Anything else, a file of the PHP format of 3.10.0 and
+ * older (`fiquela-functions.compiled.php`, never read) included, means the
+ * registry is built from the neon sources. The cache is written to a temporary
+ * file in the same folder and renamed over the old one, so no process reads a
+ * half-written file and a symlink in its place is replaced, not written
+ * through.
  *
  * `loadConfig($path)` appends the given neon file as an additional source;
  * the cache key incorporates the source list + mtimes for invalidation.
@@ -66,9 +67,11 @@ final class FunctionRegistry
     /**
      * Bumped when the cache content changes meaning. Version 2: the cache no
      * longer contains runtime registrations. Version 3: JSON instead of PHP
-     * code, in a file of another name.
+     * code, in a file of another name. Version 4: one map of every function in
+     * the order the sources register them, instead of a scalar and an
+     * aggregate map.
      */
-    private const CACHE_VERSION = 3;
+    private const CACHE_VERSION = 4;
 
     /** A larger file is not a cache this registry wrote. */
     private const CACHE_MAX_BYTES = 1048576;
@@ -254,25 +257,27 @@ final class FunctionRegistry
         $cacheFile = self::cacheFilePath();
         if ($cacheFile !== null && self::isCacheFresh($cacheFile, $sources)) {
             $cached = self::loadCache($cacheFile);
-            if ($cached !== null && self::adoptCache($cached['scalar'], $cached['aggregate'])) {
+            if ($cached !== null && self::adoptCache($cached)) {
                 return;
             }
         }
 
         self::$scalar = [];
         self::$aggregate = [];
+        $registered = [];
         foreach ($sources as $path) {
-            self::loadSource($path);
+            $registered += self::loadSource($path);
         }
         if ($cacheFile !== null) {
-            self::writeCache($cacheFile);
+            self::writeCache($cacheFile, $registered);
         }
     }
 
     /**
      * @param class-string $class
+     * @return string the name it is registered under
      */
-    private static function registerInternal(string $class, bool $override): void
+    private static function registerInternal(string $class, bool $override): string
     {
         if (!class_exists($class)) {
             throw new FunctionRegistrationException(
@@ -325,6 +330,7 @@ final class FunctionRegistry
             /** @var class-string<AggregateFunction> $class */
             self::$aggregate[$name] = $class;
         }
+        return $name;
     }
 
     /**
@@ -340,7 +346,12 @@ final class FunctionRegistry
         return __DIR__ . '/functions.neon';
     }
 
-    private static function loadSource(string $path): void
+    /**
+     * Registers the functions of a neon file, scalars then aggregates.
+     *
+     * @return array<string, class-string> the functions registered, in order
+     */
+    private static function loadSource(string $path): array
     {
         if (!is_file($path) || !is_readable($path)) {
             throw new FunctionRegistrationException(
@@ -371,6 +382,7 @@ final class FunctionRegistry
             );
         }
 
+        $registered = [];
         foreach ($decoded['scalar'] ?? [] as $class) {
             if (!is_string($class)) {
                 throw new FunctionRegistrationException(
@@ -378,7 +390,7 @@ final class FunctionRegistry
                 );
             }
             /** @var class-string $class */
-            self::registerInternal($class, override: false);
+            $registered[self::registerInternal($class, override: false)] = $class;
         }
         foreach ($decoded['aggregate'] ?? [] as $class) {
             if (!is_string($class)) {
@@ -387,8 +399,9 @@ final class FunctionRegistry
                 );
             }
             /** @var class-string $class */
-            self::registerInternal($class, override: false);
+            $registered[self::registerInternal($class, override: false)] = $class;
         }
+        return $registered;
     }
 
     private static function cacheFilePath(): ?string
@@ -535,12 +548,12 @@ final class FunctionRegistry
     }
 
     /**
-     * The maps of a cache file, or `null` when it is not trusted, not JSON, of
-     * another version or source list, or its maps are not maps of upper-cased
-     * names to class names. No class is loaded here: {@see adoptCache()} checks
-     * them.
+     * The function map of a cache file, or `null` when it is not trusted, not
+     * JSON, of another version or source list, or its map is not a map of
+     * upper-cased names to class names. No class is loaded here:
+     * {@see adoptCache()} checks them.
      *
-     * @return array{scalar: array<string, string>, aggregate: array<string, string>}|null
+     * @return array<string, string>|null
      */
     private static function loadCache(string $cacheFile): ?array
     {
@@ -562,72 +575,72 @@ final class FunctionRegistry
         if (($payload['sources'] ?? null) !== self::allSources()) {
             return null;
         }
-        $scalar = self::cachedMap($payload['scalar'] ?? null);
-        $aggregate = self::cachedMap($payload['aggregate'] ?? null);
-        if ($scalar === null || $aggregate === null || array_intersect_key($scalar, $aggregate) !== []) {
-            return null;
-        }
-        return ['scalar' => $scalar, 'aggregate' => $aggregate];
+        return self::cachedMap($payload['functions'] ?? null);
     }
 
     /**
-     * Takes the maps of a trusted cache into the registry, each class checked
-     * with {@see keepsContract()} in the order the cache lists it, scalars
-     * first. Meanwhile the registry holds the classes checked so far, as it
-     * holds the classes registered so far while the neon files are read: a
-     * `name()` that asks the registry (`has('LOWER')`) gets an answer instead
-     * of starting another bootstrap. False at the first class that fails; the
+     * Takes the functions of a trusted cache into the registry one by one, in
+     * the order the cache lists them, which is the order the sources register
+     * them; each class is checked with {@see cachedKind()} first. Meanwhile
+     * the registry holds the functions taken so far, as it holds the functions
+     * registered so far while the neon files are read: a `name()` that asks
+     * the registry (`has('COUNT')`) sees the same functions as then, and never
+     * starts another bootstrap. False at the first class that fails; the
      * caller then builds the registry from the neon files.
      *
-     * @param array<string, string> $scalar
-     * @param array<string, string> $aggregate
+     * @param array<string, string> $functions
      */
-    private static function adoptCache(array $scalar, array $aggregate): bool
+    private static function adoptCache(array $functions): bool
     {
         self::$scalar = [];
         self::$aggregate = [];
-        foreach ($scalar as $name => $class) {
-            if (!self::keepsContract($name, $class, ScalarFunction::class, AggregateFunction::class)) {
+        foreach ($functions as $name => $class) {
+            $kind = self::cachedKind($name, $class);
+            if ($kind === ScalarFunction::class) {
+                /** @var class-string<ScalarFunction> $class */
+                self::$scalar[$name] = $class;
+            } elseif ($kind === AggregateFunction::class) {
+                /** @var class-string<AggregateFunction> $class */
+                self::$aggregate[$name] = $class;
+            } else {
                 return false;
             }
-            /** @var class-string<ScalarFunction> $class */
-            self::$scalar[$name] = $class;
-        }
-        foreach ($aggregate as $name => $class) {
-            if (!self::keepsContract($name, $class, AggregateFunction::class, ScalarFunction::class)) {
-                return false;
-            }
-            /** @var class-string<AggregateFunction> $class */
-            self::$aggregate[$name] = $class;
         }
         return true;
     }
 
     /**
-     * Whether a class of the cache is what {@see register()} accepts under
-     * that name: an existing class of the given kind and not of the other,
-     * whose `name()` is the name it is registered under.
+     * The kind of a class of the cache, as {@see register()} decides it, or
+     * `null` when register() would not accept the class under that name: an
+     * existing class that implements one of the two function interfaces, not
+     * both, and whose `name()` is the name.
      *
-     * @param class-string $kind
-     * @param class-string $other
+     * @return class-string<ScalarFunction>|class-string<AggregateFunction>|null
      */
-    private static function keepsContract(string $name, string $class, string $kind, string $other): bool
+    private static function cachedKind(string $name, string $class): ?string
     {
         try {
             $interfaces = class_exists($class) ? class_implements($class) : false;
-            if ($interfaces === false || !isset($interfaces[$kind]) || isset($interfaces[$other])) {
-                return false;
+            if ($interfaces === false) {
+                return null;
+            }
+            $isScalar = isset($interfaces[ScalarFunction::class]);
+            if ($isScalar === isset($interfaces[AggregateFunction::class])) {
+                return null;
             }
             /** @var class-string<ScalarFunction|AggregateFunction> $class */
-            return strtoupper($class::name()) === $name;
+            if (strtoupper($class::name()) !== $name) {
+                return null;
+            }
+            return $isScalar ? ScalarFunction::class : AggregateFunction::class;
         } catch (\Throwable) {
-            return false;
+            return null;
         }
     }
 
     /**
-     * A map of the cache as the registry holds it, or `null`: every key an
-     * upper-cased name, every value a class name.
+     * The function map of the cache, or `null` unless every key is an
+     * upper-cased name and every value a class name.
      *
      * @return array<string, string>|null
      */
@@ -652,26 +665,24 @@ final class FunctionRegistry
     }
 
     /**
-     * Writes the registry as built from the sources. Called only right after
-     * the bootstrap, before any runtime register / override / unregister.
+     * Writes the functions the sources registered, in the order they did.
+     * Called only right after the bootstrap, before any runtime register /
+     * override / unregister.
      *
      * The content goes to a new temporary file in the same folder, which is
      * then renamed over the cache file: a process that reads the cache reads
      * either the old file or the whole new one, and a symlink in its place is
      * replaced instead of written through. Nothing is written when the
      * content cannot be JSON (a source path that is not UTF-8).
+     *
+     * @param array<string, class-string> $functions
      */
-    private static function writeCache(string $path): void
+    private static function writeCache(string $path, array $functions): void
     {
-        if (self::$scalar === null || self::$aggregate === null) {
-            return;
-        }
-
         $payload = [
             'version' => self::CACHE_VERSION,
-            'scalar' => self::$scalar,
-            'aggregate' => self::$aggregate,
             'sources' => self::allSources(),
+            'functions' => $functions,
         ];
         try {
             $content = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT) . "\n";

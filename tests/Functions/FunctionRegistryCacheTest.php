@@ -61,13 +61,13 @@ final class FunctionRegistryCacheTest extends TestCase
         $this->assertSame([$cacheFile], glob($this->tmpDir . '/{,.}[!.]*', GLOB_BRACE));
 
         $payload = $this->readPayload();
-        $this->assertSame(3, $payload['version']);
+        $this->assertSame(4, $payload['version']);
         $this->assertSame([$this->builtinNeon()], $payload['sources']);
-        $this->assertSame(Lower::class, $payload['scalar']['LOWER']);
-        $this->assertSame(Count::class, $payload['aggregate']['COUNT']);
+        $this->assertSame(Lower::class, $payload['functions']['LOWER']);
+        $this->assertSame(Count::class, $payload['functions']['COUNT']);
 
         // A fresh cache file of the current user is what the next bootstrap reads.
-        $payload['scalar']['CACHE_TEST'] = CacheTestFunction::class;
+        $payload['functions']['CACHE_TEST'] = CacheTestFunction::class;
         $this->writePayload($payload);
         $this->newProcess();
         $this->assertSame(CacheTestFunction::class, FunctionRegistry::getScalar('CACHE_TEST'));
@@ -85,7 +85,7 @@ final class FunctionRegistryCacheTest extends TestCase
         $this->assertTrue($hasLower);
         $this->assertFalse(FunctionRegistry::has('PLANTED'));
         // The registry was built from the neon sources and wrote a JSON cache.
-        $this->assertSame(Lower::class, $this->readPayload()['scalar']['LOWER']);
+        $this->assertSame(Lower::class, $this->readPayload()['functions']['LOWER']);
         $this->assertStringNotContainsString(self::MARKER, (string) file_get_contents($this->cacheFile()));
     }
 
@@ -94,7 +94,7 @@ final class FunctionRegistryCacheTest extends TestCase
      */
     public static function invalidCacheProvider(): iterable
     {
-        yield 'not JSON' => [fn (array $payload): string => '{"version": 3, "scalar": '];
+        yield 'not JSON' => [fn (array $payload): string => '{"version": 4, "functions": '];
         yield 'not an object' => [fn (array $payload): string => '"FQL\\\\Functions\\\\String\\\\Lower"'];
         yield 'too deep' => [fn (array $payload): array => ['nested' => [[[['x']]]]] + $payload];
         yield 'too large' => [fn (array $payload): string => str_pad(
@@ -107,36 +107,33 @@ final class FunctionRegistryCacheTest extends TestCase
             return $payload;
         }];
         yield 'version 2' => [fn (array $payload): array => ['version' => 2] + $payload];
-        yield 'version as text' => [fn (array $payload): array => ['version' => '3'] + $payload];
+        yield 'version as text' => [fn (array $payload): array => ['version' => '4'] + $payload];
         yield 'other sources' => [fn (array $payload): array => ['sources' => ['/some/other.neon']] + $payload];
         yield 'no sources' => [function (array $payload): array {
             unset($payload['sources']);
             return $payload;
         }];
-        yield 'no scalar map' => [function (array $payload): array {
-            unset($payload['scalar']);
+        yield 'no function map' => [function (array $payload): array {
+            unset($payload['functions']);
             return $payload;
         }];
-        yield 'scalar map is text' => [fn (array $payload): array => ['scalar' => 'LOWER'] + $payload];
-        yield 'aggregate map is a number' => [fn (array $payload): array => ['aggregate' => 1] + $payload];
+        yield 'function map is text' => [fn (array $payload): array => ['functions' => 'LOWER'] + $payload];
+        yield 'function map is a number' => [fn (array $payload): array => ['functions' => 1] + $payload];
+        yield 'function map is a list' => [fn (array $payload): array => ['functions' => [Lower::class]] + $payload];
         yield 'lower-case name' => [
-            fn (array $payload): array => self::withScalar($payload, 'cache_test', CacheTestFunction::class),
+            fn (array $payload): array => self::withFunction($payload, 'cache_test', CacheTestFunction::class),
         ];
-        yield 'empty name' => [fn (array $payload): array => self::withScalar($payload, '', CacheTestFunction::class)];
-        yield 'numeric name' => [fn (array $payload): array => self::withScalar($payload, '7', CacheTestFunction::class)];
-        yield 'class is a number' => [fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', 7)];
-        yield 'class is a list' => [fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', ['x'])];
+        yield 'empty name' => [fn (array $payload): array => self::withFunction($payload, '', CacheTestFunction::class)];
+        yield 'numeric name' => [fn (array $payload): array => self::withFunction($payload, '7', CacheTestFunction::class)];
+        yield 'class is a number' => [fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', 7)];
+        yield 'class is a list' => [fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', ['x'])];
         yield 'class is code' => [
-            fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', 'Foo;system("id")'),
+            fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', 'Foo;system("id")'),
         ];
         yield 'class with a leading backslash' => [
-            fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', '\\' . CacheTestFunction::class),
+            fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', '\\' . CacheTestFunction::class),
         ];
-        yield 'class is empty' => [fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', '')];
-        yield 'name in both maps' => [function (array $payload): array {
-            $payload['aggregate']['LOWER'] = Count::class;
-            return $payload;
-        }];
+        yield 'class is empty' => [fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', '')];
     }
 
     /**
@@ -148,7 +145,7 @@ final class FunctionRegistryCacheTest extends TestCase
         FunctionRegistry::has('LOWER');
         $valid = $this->readPayload();
         // A valid cache would replace LOWER; every broken one falls back to the neon files.
-        $valid['scalar']['LOWER'] = CacheTestLower::class;
+        $valid['functions']['LOWER'] = CacheTestLower::class;
         $this->writePayload($corrupt($valid));
 
         $this->newProcess();
@@ -157,8 +154,32 @@ final class FunctionRegistryCacheTest extends TestCase
         $this->assertFalse(FunctionRegistry::has('CACHE_TEST'));
         // ... and the rebuilt cache is valid again.
         $rebuilt = $this->readPayload();
-        $this->assertSame(3, $rebuilt['version']);
-        $this->assertSame(Lower::class, $rebuilt['scalar']['LOWER']);
+        $this->assertSame(4, $rebuilt['version']);
+        $this->assertSame(Lower::class, $rebuilt['functions']['LOWER']);
+    }
+
+    public function testCacheOfVersion3IsRebuilt(): void
+    {
+        // The two maps of version 3, valid but for the order between them.
+        FunctionRegistry::has('LOWER');
+        $aggregates = FunctionRegistry::all()['aggregate'];
+        $functions = $this->readPayload()['functions'];
+        $this->assertIsArray($functions);
+        $functions['LOWER'] = CacheTestLower::class;
+        $this->writePayload([
+            'version' => 3,
+            'scalar' => array_diff_key($functions, $aggregates),
+            'aggregate' => array_intersect_key($functions, $aggregates),
+            'sources' => [$this->builtinNeon()],
+        ]);
+
+        $this->newProcess();
+        $this->assertSame(Lower::class, FunctionRegistry::getScalar('LOWER'));
+        $this->assertSame(Count::class, FunctionRegistry::getAggregate('COUNT'));
+        $rebuilt = $this->readPayload();
+        $this->assertSame(4, $rebuilt['version']);
+        $this->assertArrayNotHasKey('scalar', $rebuilt);
+        $this->assertSame(Lower::class, $rebuilt['functions']['LOWER']);
     }
 
     /**
@@ -167,35 +188,25 @@ final class FunctionRegistryCacheTest extends TestCase
     public static function contractBreakingProvider(): iterable
     {
         yield 'class that does not exist' => [
-            fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', 'Functions\\NoSuchFunction'),
+            fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', 'Functions\\NoSuchFunction'),
             'CACHE_TEST',
         ];
         yield 'class that is not a function' => [
-            fn (array $payload): array => self::withScalar($payload, 'CACHE_TEST', CacheTestNotAFunction::class),
+            fn (array $payload): array => self::withFunction($payload, 'CACHE_TEST', CacheTestNotAFunction::class),
             'CACHE_TEST',
         ];
         yield 'class of both kinds' => [
-            fn (array $payload): array => self::withScalar($payload, 'CACHE_BOTH', CacheTestBothKinds::class),
+            fn (array $payload): array => self::withFunction($payload, 'CACHE_BOTH', CacheTestBothKinds::class),
             'CACHE_BOTH',
         ];
         yield 'name the class does not have' => [
-            fn (array $payload): array => self::withScalar($payload, 'CACHE_OTHER', CacheTestFunction::class),
+            fn (array $payload): array => self::withFunction($payload, 'CACHE_OTHER', CacheTestFunction::class),
             'CACHE_OTHER',
         ];
-        yield 'scalar in the aggregate map' => [function (array $payload): array {
-            /** @var array<string, string> $aggregate */
-            $aggregate = $payload['aggregate'];
-            $aggregate['CACHE_TEST'] = CacheTestFunction::class;
-            $payload['aggregate'] = $aggregate;
-            return $payload;
-        }, 'CACHE_TEST'];
-        yield 'aggregate in the scalar map' => [function (array $payload): array {
-            /** @var array<string, string> $aggregate */
-            $aggregate = $payload['aggregate'];
-            unset($aggregate['COUNT']);
-            $payload['aggregate'] = $aggregate;
-            return self::withScalar($payload, 'COUNT', Count::class);
-        }, 'COUNT'];
+        yield 'aggregate under the name of a scalar' => [
+            fn (array $payload): array => self::withFunction($payload, 'UPPER', Count::class),
+            'CACHE_TEST',
+        ];
     }
 
     /**
@@ -206,19 +217,18 @@ final class FunctionRegistryCacheTest extends TestCase
     {
         FunctionRegistry::has('LOWER');
         $valid = $this->readPayload();
-        $valid['scalar']['LOWER'] = CacheTestLower::class;
+        $valid['functions']['LOWER'] = CacheTestLower::class;
         $this->writePayload($corrupt($valid));
 
         $this->newProcess();
         $this->assertSame(Lower::class, FunctionRegistry::getScalar('LOWER'));
         $this->assertSame(Count::class, FunctionRegistry::getAggregate('COUNT'));
         $this->assertNull(FunctionRegistry::getScalar('COUNT'));
-        if ($name !== 'COUNT') {
-            $this->assertFalse(FunctionRegistry::has($name));
-        }
+        $this->assertNotNull(FunctionRegistry::getScalar('UPPER'));
+        $this->assertFalse(FunctionRegistry::has($name));
         $this->assertArrayNotHasKey(self::MARKER, $GLOBALS, 'A class of the cache ran');
         // The rebuilt cache holds the neon files' map.
-        $this->assertSame(Lower::class, $this->readPayload()['scalar']['LOWER']);
+        $this->assertSame(Lower::class, $this->readPayload()['functions']['LOWER']);
     }
 
     public function testWithoutPosixTheCacheIsNeitherReadNorWritten(): void
@@ -229,10 +239,9 @@ final class FunctionRegistryCacheTest extends TestCase
         mkdir($planted);
         mkdir($fresh);
         $cache = json_encode([
-            'version' => 3,
-            'scalar' => ['SUB_CACHE' => 'SubprocessCacheFunction'],
-            'aggregate' => [],
+            'version' => 4,
             'sources' => [$this->builtinNeon()],
+            'functions' => ['SUB_CACHE' => 'SubprocessCacheFunction'],
         ], JSON_UNESCAPED_SLASHES);
         file_put_contents($planted . '/fiquela-functions.cache.json', $cache);
         touch($planted . '/fiquela-functions.cache.json', time() + 3600);
@@ -268,11 +277,21 @@ foreach ([' . var_export($planted, true) . ', ' . var_export($fresh, true) . '] 
         $this->assertSame([], glob($fresh . '/*'));
     }
 
-    public function testNameThatAsksTheRegistryWorksFromTheNeonFilesAndFromTheCache(): void
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function earlierFunctionProvider(): iterable
     {
-        // A function of a loadConfig() file whose name() asks for LOWER, run as two
-        // processes: the first builds the registry from the neon files and writes the
-        // cache, the second reads it.
+        yield 'an earlier scalar' => ['LOWER'];
+        yield 'an earlier aggregate' => ['COUNT'];
+    }
+
+    #[DataProvider('earlierFunctionProvider')]
+    public function testNameThatAsksTheRegistryWorksFromTheNeonFilesAndFromTheCache(string $asked): void
+    {
+        // A function of a loadConfig() file whose name() asks for a built-in function,
+        // registered before it, run as two processes: the first builds the registry from
+        // the neon files and writes the cache, the second reads it.
         $neon = $this->tmpDir . '/reentrant.neon';
         file_put_contents($neon, "scalar:\n    - ReentrantNameFunction\n");
         $autoload = realpath(__DIR__ . '/../../vendor/autoload.php');
@@ -283,7 +302,7 @@ require ' . var_export($autoload, true) . ';
 use FQL\Functions\FunctionRegistry;
 final class ReentrantNameFunction implements \FQL\Functions\Core\ScalarFunction
 {
-    public static function name(): string { return FunctionRegistry::has("LOWER") ? "REENTRANT" : "NO_LOWER"; }
+    public static function name(): string { return FunctionRegistry::has(' . var_export($asked, true) . ') ? "REENTRANT" : "NOT_SEEN"; }
     public static function execute(mixed $value): string { return (string) $value; }
 }
 final class ReentrantExtraFunction implements \FQL\Functions\Core\ScalarFunction
@@ -295,7 +314,7 @@ FunctionRegistry::setCacheDir(' . var_export($this->tmpDir, true) . ');
 FunctionRegistry::loadConfig(' . var_export($neon, true) . ');
 echo json_encode([
     FunctionRegistry::getScalar("REENTRANT"),
-    FunctionRegistry::has("NO_LOWER"),
+    FunctionRegistry::has("NOT_SEEN"),
     FunctionRegistry::has("REENTRANT_EXTRA"),
     FunctionRegistry::getScalar("LOWER"),
 ]);
@@ -318,10 +337,14 @@ echo json_encode([
         );
         $payload = $this->readPayload();
         $this->assertSame([$this->builtinNeon(), $neon], $payload['sources']);
-        $this->assertSame('ReentrantNameFunction', $payload['scalar']['REENTRANT']);
+        $this->assertIsArray($payload['functions']);
+        $this->assertSame('ReentrantNameFunction', $payload['functions']['REENTRANT']);
+        // In the order the sources registered them: the asked function first.
+        $names = array_keys($payload['functions']);
+        $this->assertLessThan(array_search('REENTRANT', $names, true), array_search($asked, $names, true));
 
         // A valid entry only the cache has shows that the second process reads it.
-        $this->writePayload(self::withScalar($payload, 'REENTRANT_EXTRA', 'ReentrantExtraFunction'));
+        $this->writePayload(self::withFunction($payload, 'REENTRANT_EXTRA', 'ReentrantExtraFunction'));
         $this->assertSame(
             json_encode(['ReentrantNameFunction', false, true, Lower::class]),
             $run(),
@@ -333,7 +356,7 @@ echo json_encode([
     {
         FunctionRegistry::has('LOWER');
         $payload = $this->readPayload();
-        $payload['scalar']['CACHE_TEST'] = CacheTestFunction::class;
+        $payload['functions']['CACHE_TEST'] = CacheTestFunction::class;
         $this->writePayload($payload);
         chmod($this->cacheFile(), 0666);
 
@@ -344,14 +367,14 @@ echo json_encode([
         // The rebuilt registry replaced the file with one only its owner writes.
         clearstatcache();
         $this->assertSame(0, fileperms($this->cacheFile()) & 0022);
-        $this->assertArrayNotHasKey('CACHE_TEST', $this->readPayload()['scalar']);
+        $this->assertArrayNotHasKey('CACHE_TEST', $this->readPayload()['functions']);
     }
 
     public function testSymlinkedCacheFileIsNotReadNorWrittenThrough(): void
     {
         FunctionRegistry::has('LOWER');
         $payload = $this->readPayload();
-        $payload['scalar']['CACHE_TEST'] = CacheTestFunction::class;
+        $payload['functions']['CACHE_TEST'] = CacheTestFunction::class;
         $targetDir = $this->tmpDir . '-target';
         mkdir($targetDir, 0755);
         $this->cleanup[] = $targetDir;
@@ -465,12 +488,12 @@ echo json_encode([
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */
-    private static function withScalar(array $payload, string $name, mixed $class): array
+    private static function withFunction(array $payload, string $name, mixed $class): array
     {
-        /** @var array<string, mixed> $scalar */
-        $scalar = $payload['scalar'];
-        $scalar[$name] = $class;
-        $payload['scalar'] = $scalar;
+        /** @var array<string, mixed> $functions */
+        $functions = $payload['functions'];
+        $functions[$name] = $class;
+        $payload['functions'] = $functions;
         return $payload;
     }
 
