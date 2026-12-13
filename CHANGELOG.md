@@ -142,7 +142,8 @@
   U+FFFE or U+FFFF, gave a file no XML parser reads; an object that could not be written as
   JSON was written as empty text. Such a row throws `UnexpectedValueException` now, naming
   the element or attribute (and the character), before any of it is written, and the
-  export leaves no file.
+  export leaves no file. Each value is turned into text once, and the text that was
+  checked is the text written (a `Stringable` is called once).
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.

@@ -249,6 +249,32 @@ class XmlWriterTest extends TestCase
         $this->assertSame(['1', '3'], $ids);
     }
 
+    public function testEachValueIsTurnedIntoTextOnceAndWrittenAsChecked(): void
+    {
+        // Each object gives text XML can hold the first time, and a control character after.
+        $values = [];
+        foreach (['text', 'attribute', 'value', 'item', 'nested'] as $place) {
+            $values[$place] = new XmlWriterChangingText($place);
+        }
+        $this->write([[
+            'name' => $values['text'],
+            'price' => ['@attributes' => ['cur' => $values['attribute']], 'value' => $values['value']],
+            'tag' => ['plain', $values['item']],
+            'info' => ['note' => $values['nested']],
+        ]]);
+
+        foreach ($values as $place => $value) {
+            $this->assertSame(1, $value->calls, $place);
+        }
+        $xml = simplexml_load_file($this->target);
+        $this->assertNotFalse($xml, 'The file is well-formed XML');
+        $this->assertSame('text', (string) $xml->ITEM->name);
+        $this->assertSame('attribute', (string) $xml->ITEM->price['cur']);
+        $this->assertSame('value', (string) $xml->ITEM->price);
+        $this->assertSame('item', (string) $xml->ITEM->tag[1]);
+        $this->assertSame('nested', (string) $xml->ITEM->info->note);
+    }
+
     public function testTextXmlHoldsIsWritten(): void
     {
         $text = "tab\tnew\nline \u{D7FF}\u{E000}\u{FFFD}\u{10000}\u{10FFFF} čaj <&>";
@@ -292,5 +318,20 @@ class XmlWriterTest extends TestCase
         $this->assertNotFalse($start);
 
         return substr($body, $start + strlen('<SHOP>'), -strlen('</SHOP>') - 1);
+    }
+}
+
+/** @internal Text XML can hold on the first call, a control character on every later one. */
+final class XmlWriterChangingText implements \Stringable
+{
+    public int $calls = 0;
+
+    public function __construct(private readonly string $text)
+    {
+    }
+
+    public function __toString(): string
+    {
+        return ++$this->calls === 1 ? $this->text : "changed\x01";
     }
 }

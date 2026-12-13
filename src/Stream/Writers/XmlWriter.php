@@ -33,7 +33,9 @@ use FQL\Query\FileQuery;
  * (not the control characters below U+0020 other than tab, line feed and carriage
  * return, nor U+FFFE and U+FFFF); otherwise the file would not be XML a parser reads.
  * Such a row throws {@see UnexpectedValueException} before any of it is written, as
- * does an object whose value cannot be written as JSON.
+ * does an object whose value cannot be written as JSON. Each value is turned into
+ * text once, for the check, and that text is what is written (a `Stringable` is
+ * called once).
  */
 class XmlWriter implements Writer
 {
@@ -79,8 +81,8 @@ class XmlWriter implements Writer
      */
     public function write(array $row): void
     {
-        $this->assertWritable($row, $this->rowElement, true);
-        $this->writeElement($this->rowElement, $row, true);
+        // The whole row is checked first; what is written is the text that was checked.
+        $this->writeElement($this->rowElement, $this->prepare($row, $this->rowElement, true), true);
     }
 
     public function close(): void
@@ -99,11 +101,14 @@ class XmlWriter implements Writer
 
     /**
      * Writes `$value` under `$name`: once, or once per item of a list.
+     *
+     * @param string|array<int|string, mixed> $value
      */
-    private function writeNamed(string $name, mixed $value): void
+    private function writeNamed(string $name, string|array $value): void
     {
         if (is_array($value) && array_is_list($value)) {
             foreach ($value as $item) {
+                /** @var string|array<int|string, mixed> $item */
                 $this->writeElement($name, $item);
             }
             return;
@@ -113,14 +118,17 @@ class XmlWriter implements Writer
     }
 
     /**
+     * Writes a value {@see prepare()} gave: every text and attribute value is text.
+     *
+     * @param string|array<int|string, mixed> $value
      * @param bool $row the value is a row: its keys are column names, even 0, 1, …
      */
-    private function writeElement(string $name, mixed $value, bool $row = false): void
+    private function writeElement(string $name, string|array $value, bool $row = false): void
     {
         $this->writer->startElement($this->sanitizeElementName($name));
 
         if (!is_array($value)) {
-            $this->writeText($value);
+            $this->writer->text($value);
             $this->writer->endElement();
             return;
         }
@@ -128,6 +136,7 @@ class XmlWriter implements Writer
         if (!$row && array_is_list($value)) {
             // A list directly inside a list has no name of its own.
             foreach ($value as $item) {
+                /** @var string|array<int|string, mixed> $item */
                 $this->writeElement(self::LIST_ITEM_ELEMENT, $item);
             }
             $this->writer->endElement();
@@ -137,96 +146,109 @@ class XmlWriter implements Writer
         $attributes = $value[self::ATTRIBUTES_KEY] ?? null;
         if (is_array($attributes) && $attributes !== [] && !array_is_list($attributes)) {
             foreach ($attributes as $attribute => $attributeValue) {
-                $this->writer->writeAttribute(
-                    $this->sanitizeElementName((string) $attribute),
-                    $this->scalarText($attributeValue) ?? ''
-                );
+                /** @var string $attributeValue */
+                $this->writer->writeAttribute($this->sanitizeElementName((string) $attribute), $attributeValue);
             }
             unset($value[self::ATTRIBUTES_KEY]);
 
             if (array_keys($value) === [self::VALUE_KEY] && !is_array($value[self::VALUE_KEY])) {
-                $this->writeText($value[self::VALUE_KEY]);
+                /** @var string $text */
+                $text = $value[self::VALUE_KEY];
+                $this->writer->text($text);
                 $this->writer->endElement();
                 return;
             }
         }
 
         foreach ($value as $childName => $childValue) {
+            /** @var string|array<int|string, mixed> $childValue */
             $this->writeNamed((string) $childName, $childValue);
         }
         $this->writer->endElement();
     }
 
     /**
-     * Walks `$value` as {@see writeElement()} writes it and throws when it cannot be
-     * written as XML that reads back as it is: two keys of one element under the same
-     * name, or a value that is not text XML can hold.
+     * Walks `$value` as {@see writeElement()} writes it, throws when it cannot be
+     * written as XML that reads back as it is (two keys of one element under the same
+     * name, a value that is not text XML can hold), and returns it with every text and
+     * attribute value replaced by its text: each value is turned into text once, and
+     * the text that was checked is the text written.
      *
      * @param array<int|string, mixed> $value
      * @param string $name the XML name of the element `$value` is written in
      * @param bool $row the value is a row: its keys are column names, even 0, 1, …
+     * @return array<int|string, mixed> the same keys and nesting, every leaf a string
      * @throws InvalidArgumentException
      * @throws UnexpectedValueException
      */
-    private function assertWritable(array $value, string $name, bool $row): void
+    private function prepare(array $value, string $name, bool $row): array
     {
         if (!$row && array_is_list($value)) {
             // `<item>` elements, one per item.
-            $this->assertItemsWritable($value, self::LIST_ITEM_ELEMENT);
-            return;
+            return $this->prepareItems($value, self::LIST_ITEM_ELEMENT);
         }
 
+        $children = $value;
         $attributes = $value[self::ATTRIBUTES_KEY] ?? null;
         if (is_array($attributes) && $attributes !== [] && !array_is_list($attributes)) {
             $this->assertDistinctKeys($attributes, 'the attribute %s');
             foreach ($attributes as $attribute => $attributeValue) {
-                $this->assertText($attributeValue, $name, $this->sanitizeElementName((string) $attribute));
+                $attributes[$attribute] = $this->text(
+                    $attributeValue,
+                    $name,
+                    $this->sanitizeElementName((string) $attribute)
+                );
             }
-            unset($value[self::ATTRIBUTES_KEY]);
-            if (array_keys($value) === [self::VALUE_KEY] && !is_array($value[self::VALUE_KEY])) {
-                $this->assertText($value[self::VALUE_KEY], $name);
-                return;
+            $value[self::ATTRIBUTES_KEY] = $attributes;
+            unset($children[self::ATTRIBUTES_KEY]);
+            if (array_keys($children) === [self::VALUE_KEY] && !is_array($children[self::VALUE_KEY])) {
+                $value[self::VALUE_KEY] = $this->text($children[self::VALUE_KEY], $name);
+                return $value;
             }
         }
 
-        $this->assertDistinctKeys($value, '<%s>');
-        foreach ($value as $key => $child) {
+        $this->assertDistinctKeys($children, '<%s>');
+        foreach ($children as $key => $child) {
             $childName = $this->sanitizeElementName((string) $key);
-            if (is_array($child) && array_is_list($child)) {
-                // A list repeats one element per item.
-                $this->assertItemsWritable($child, $childName);
-            } else {
-                $this->assertElementWritable($child, $childName);
-            }
+            // A list repeats one element per item.
+            $value[$key] = is_array($child) && array_is_list($child)
+                ? $this->prepareItems($child, $childName)
+                : $this->prepareElement($child, $childName);
         }
+        return $value;
     }
 
     /**
      * @param list<mixed> $items
+     * @return list<string|array<int|string, mixed>>
      */
-    private function assertItemsWritable(array $items, string $name): void
+    private function prepareItems(array $items, string $name): array
     {
+        $prepared = [];
         foreach ($items as $item) {
-            $this->assertElementWritable($item, $name);
+            $prepared[] = $this->prepareElement($item, $name);
         }
-    }
-
-    private function assertElementWritable(mixed $value, string $name): void
-    {
-        if (is_array($value)) {
-            $this->assertWritable($value, $name, false);
-        } else {
-            $this->assertText($value, $name);
-        }
+        return $prepared;
     }
 
     /**
+     * @return string|array<int|string, mixed>
+     */
+    private function prepareElement(mixed $value, string $name): string|array
+    {
+        return is_array($value) ? $this->prepare($value, $name, false) : $this->text($value, $name);
+    }
+
+    /**
+     * The text a value is written as, checked: a scalar as text, `null` empty, an
+     * object as its string or as JSON.
+     *
      * @param string $element the XML name of the element the value is written in
      * @param string|null $attribute the XML name of the attribute, for an attribute value
-     * @throws UnexpectedValueException when the value is not valid UTF-8, holds a
-     *     character XML 1.0 cannot hold, or is an object that cannot be written as JSON
+     * @throws UnexpectedValueException when the text is not valid UTF-8, holds a
+     *     character XML 1.0 cannot hold, or the object cannot be written as JSON
      */
-    private function assertText(mixed $value, string $element, ?string $attribute = null): void
+    private function text(mixed $value, string $element, ?string $attribute = null): string
     {
         $place = $attribute === null
             ? sprintf('the text of <%s>', $element)
@@ -254,6 +276,7 @@ class XmlWriter implements Writer
                 mb_ord($match[0], 'UTF-8')
             ));
         }
+        return $text;
     }
 
     /**
@@ -280,14 +303,10 @@ class XmlWriter implements Writer
         }
     }
 
-    private function writeText(mixed $value): void
-    {
-        $this->writer->text($this->scalarText($value) ?? '');
-    }
-
     /**
      * The text of a value: a scalar as text, `null` empty, an object as its string or
-     * as JSON; `null` when it cannot be written as JSON.
+     * as JSON; `null` when it cannot be written as JSON. Called once per value, by
+     * {@see text()}.
      */
     private function scalarText(mixed $value): ?string
     {
