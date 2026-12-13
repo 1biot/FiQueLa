@@ -6,8 +6,8 @@
 > the function registry cache is a JSON file that is never run, a SELECT alias in WHERE
 > throws instead of matching nothing, `into()` writes columns with integer keys and refuses
 > XML names that would merge, and a path next to a base path is resolved as the file system
-> resolves it, an absolute one included, and a failed `into()` leaves no file behind. Results
-> that were right before do not change.
+> resolves it, an absolute one included, and a failed `into()` leaves no file behind. A query
+> that gave the right result before gives the same result, except as described under Changed.
 
 ### Changed
 
@@ -25,7 +25,8 @@
   query runs, and a field with the value `null` counts. The check is made when the name is
   read, so a CASE branch that is not taken does not throw
   (`WHERE CASE WHEN id = 1 THEN b ELSE "keep" END = "keep"` on a row without `b` takes
-  ELSE). The same for the fluent `where('b', …)`, expressions, lists and condition groups;
+  ELSE); every argument of a function is read, `IF()`, `IFNULL()` and `COALESCE()`
+  included. The same for the fluent `where('b', …)`, expressions, lists and condition groups;
   the value of a fluent condition (`where('brand', Operator::EQUAL, 'b')`) is not read as an
   alias. Names are matched by the key of the row they read, with the rules of field access
   and output paths: `` `b` `` is the alias `b`, in FQL and in the fluent ``where('`b`', …)``,
@@ -46,7 +47,10 @@
   from a temporary file in the same folder (see Fixed). Where `link()` is disabled
   (`disable_functions`) or the file system has no hard links (FAT, exFAT, some network and
   FUSE file systems), `INTO` throws `UnableOpenFileException` naming `link()` and writes
-  nothing.
+  nothing. A `file://` URL is a path like any other; a target that is a stream
+  (`into('csv("php://output")')`, a stream wrapper such as `s3://`) is written directly, as
+  before: it is refused as existing only when the stream can tell, and a failed export
+  leaves in it what was written.
 - **The function registry cache needs `ext-posix` and is not used on Windows.** Without the
   owner of the cache file it cannot be trusted, so the registry is built from the neon files
   in every process there. `ext-posix` (`posix_geteuid()`) is now in `suggest`. Reading the
@@ -73,10 +77,11 @@
   whose `name()` is the name), otherwise the registry is built from the neon files too. The
   classes are checked and added one by one in the order the sources registered them, so a
   `name()` that asks the registry (`FunctionRegistry::has('COUNT')`) sees the functions it
-  saw when the neon files were read, and never starts another bootstrap. The cache is written to a
-  temporary file in the same folder and renamed over the old one, so no process reads a
-  half-written file and a symlink in its place is replaced instead of written through (it
-  overwrote the file it pointed to).
+  saw when the neon files were read, and never starts another bootstrap. A class written
+  with a leading backslash (`\App\Fn`) is registered and cached as `App\Fn`. The cache is
+  written to a temporary file in the same folder and renamed over the old one, so no
+  process reads a half-written file and a symlink in its place is replaced instead of
+  written through (it overwrote the file it pointed to).
 - **`into()` dropped columns with integer keys.** It passed only string keys to the writer,
   so a CSV read with `useHeader: "0"` (keys 0, 1, …) was written as empty rows (`[[], [],
   …]`). Every column is written now, named by its key as text: JSON and NDJSON write objects
@@ -127,15 +132,37 @@
   created meanwhile is never replaced (`FileAlreadyExistsException`). On an error the
   original exception is passed on, and the temporary file and the folders this export
   created (when empty) are removed. Rows still stream to the file, and an existing target
-  is still refused before anything is written.
-- **The JSON and NDJSON writers left out what they could not write.** The NDJSON writer
-  skipped a row `json_encode()` could not encode (invalid UTF-8) and ignored a failed or
-  partial `fwrite()`, so an export with such a row in the middle succeeded without it; a
-  target it could not open was written as nothing, without an error. The JSON writer wrote
-  nothing when the rows could not be encoded. Both throw now: `UnexpectedValueException`
-  with the JSON error for a row that is not valid JSON (NDJSON names the row), and
+  is still refused before anything is written. The target's path is resolved as the file
+  system resolves it, each `..` after the part before it, and the temporary file, the
+  folders and the target are made there (`missing/../existing/out.csv` is
+  `existing/out.csv`); the folders are created one by one, and only those this export
+  created are removed. A target that names a folder (`out.csv/`, `exports/..`) throws
+  `UnableOpenFileException` before anything is written, and an error names the target, not
+  the temporary file.
+- **The JSON, NDJSON, CSV, XLSX and ODS writers left out what they could not write.** The
+  NDJSON writer skipped a row `json_encode()` could not encode (invalid UTF-8) and ignored
+  a failed or partial `fwrite()`, so an export with such a row in the middle succeeded
+  without it; a target it could not open was written as nothing, without an error. The
+  JSON writer wrote nothing when the rows could not be encoded. Both throw now:
+  `UnexpectedValueException` with the JSON error for a row that is not valid JSON (NDJSON
+  names the row), and
   `UnableOpenFileException` for a target that cannot be opened or data not written whole,
-  so the export fails and leaves no file.
+  so the export fails and leaves no file. A nested value whose JSON fails (`INF`, text that
+  is not UTF-8) was an empty cell in CSV, `FALSE` in XLSX and `TRUE` in ODS, and text that
+  is not UTF-8 an empty cell in XLSX and ODS; these writers throw
+  `UnexpectedValueException` now, naming the row and the column.
+- **The CSV, XML, XLSX and ODS writers wrote what fit on a full disk, without an error.**
+  `\XMLWriter::openUri()` does not report a failed write, so the XML writer left a file cut
+  short, and `into()` created the target from it. It writes the XML with `fwrite()` now, in
+  parts of about 64 KB and the rest on `close()`, and a part not written whole throws
+  `UnableOpenFileException` (so does every later write and the close: the file is
+  incomplete). A target it cannot open throws `UnableOpenFileException` (it was a PHP
+  `Error`), and `close()` closes the file (it stayed open until the writer was destroyed).
+  OpenSpout copies the finished XLSX or ODS archive into the file without checking the
+  copy, so a full disk left the file empty or cut short; `close()` checks that the file
+  opens as a consistent ZIP archive now and throws `UnableOpenFileException` otherwise. The
+  CSV writer took a last row written in part as written; it collects the rows in memory
+  and writes them as the XML writer does now (the file is the same, written faster).
 - **The XML writer wrote files that are not XML.** Text and attribute values went to the
   file as they were, so a value that was not valid UTF-8 (a windows-1250 CSV read without
   its encoding), or held a control character other than tab, line feed and carriage return,
@@ -143,7 +170,7 @@
   JSON was written as empty text. Such a row throws `UnexpectedValueException` now, naming
   the element or attribute (and the character), before any of it is written, and the
   export leaves no file. Each value is turned into text once, and the text that was
-  checked is the text written (a `Stringable` is called once).
+  checked is the text written (a `Stringable` is called once); the row itself is only read.
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.
