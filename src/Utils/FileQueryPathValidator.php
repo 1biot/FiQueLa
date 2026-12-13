@@ -77,13 +77,17 @@ class FileQueryPathValidator
     }
 
     /**
-     * `realpath()`, false also when its result is still a symlink: PHP returns one for
-     * a symlink loop reached through another symlink (`/var` → `/private/var` on macOS).
+     * `realpath()` of a path that exists, or false. PHP's realpath cache can answer for
+     * a symlink to a missing file with that missing file (Linux, after a stat of the
+     * link), and `realpath()` returns a symlink for a loop reached through another
+     * symlink (`/var` → `/private/var` on macOS): the cached entry of the path is
+     * dropped first, and a result that does not exist or is still a symlink is false.
      */
     private static function realPath(string $path): string|false
     {
+        clearstatcache(true, $path);
         $resolved = realpath($path);
-        return $resolved === false || is_link($resolved) ? false : $resolved;
+        return $resolved === false || !file_exists($resolved) || is_link($resolved) ? false : $resolved;
     }
 
     /** As many symlinks as Linux follows in one path; more, or a loop, is refused. */
