@@ -40,7 +40,9 @@ use Nette\Neon\Neon;
  * version and sources match, both maps are maps of upper-cased names to class
  * names, and every class is a function of its kind with the name it is
  * registered under, as {@see register()} requires (checked after the file is
- * trusted, since it loads the classes). Anything else, a file of the PHP
+ * trusted, since it loads the classes, and added to the registry one by one as
+ * the neon files are, so a `name()` that asks the registry gets an answer
+ * instead of starting another bootstrap). Anything else, a file of the PHP
  * format of 3.10.0 and older (`fiquela-functions.compiled.php`, never read)
  * included, means the registry is built from the neon sources. The cache is
  * written to a
@@ -252,9 +254,7 @@ final class FunctionRegistry
         $cacheFile = self::cacheFilePath();
         if ($cacheFile !== null && self::isCacheFresh($cacheFile, $sources)) {
             $cached = self::loadCache($cacheFile);
-            if ($cached !== null) {
-                self::$scalar = $cached['scalar'];
-                self::$aggregate = $cached['aggregate'];
+            if ($cached !== null && self::adoptCache($cached['scalar'], $cached['aggregate'])) {
                 return;
             }
         }
@@ -536,12 +536,11 @@ final class FunctionRegistry
 
     /**
      * The maps of a cache file, or `null` when it is not trusted, not JSON, of
-     * another version or source list, its maps are not maps of upper-cased
-     * names to class names, or a class is not the function it is registered
-     * as. The classes are loaded only for a trusted file of a valid shape.
+     * another version or source list, or its maps are not maps of upper-cased
+     * names to class names. No class is loaded here: {@see adoptCache()} checks
+     * them.
      *
-     * @return array{scalar: array<string, class-string<ScalarFunction>>,
-     *               aggregate: array<string, class-string<AggregateFunction>>}|null
+     * @return array{scalar: array<string, string>, aggregate: array<string, string>}|null
      */
     private static function loadCache(string $cacheFile): ?array
     {
@@ -568,43 +567,62 @@ final class FunctionRegistry
         if ($scalar === null || $aggregate === null || array_intersect_key($scalar, $aggregate) !== []) {
             return null;
         }
-        if (
-            !self::keepsContract($scalar, ScalarFunction::class, AggregateFunction::class)
-            || !self::keepsContract($aggregate, AggregateFunction::class, ScalarFunction::class)
-        ) {
-            return null;
-        }
-        /** @var array<string, class-string<ScalarFunction>> $scalar */
-        /** @var array<string, class-string<AggregateFunction>> $aggregate */
         return ['scalar' => $scalar, 'aggregate' => $aggregate];
     }
 
     /**
-     * Whether every class of a cached map is what {@see register()} accepts
-     * under that name: an existing class of the given kind and not of the
-     * other, whose `name()` is the name it is registered under.
+     * Takes the maps of a trusted cache into the registry, each class checked
+     * with {@see keepsContract()} in the order the cache lists it, scalars
+     * first. Meanwhile the registry holds the classes checked so far, as it
+     * holds the classes registered so far while the neon files are read: a
+     * `name()` that asks the registry (`has('LOWER')`) gets an answer instead
+     * of starting another bootstrap. False at the first class that fails; the
+     * caller then builds the registry from the neon files.
      *
-     * @param array<string, string> $map
+     * @param array<string, string> $scalar
+     * @param array<string, string> $aggregate
+     */
+    private static function adoptCache(array $scalar, array $aggregate): bool
+    {
+        self::$scalar = [];
+        self::$aggregate = [];
+        foreach ($scalar as $name => $class) {
+            if (!self::keepsContract($name, $class, ScalarFunction::class, AggregateFunction::class)) {
+                return false;
+            }
+            /** @var class-string<ScalarFunction> $class */
+            self::$scalar[$name] = $class;
+        }
+        foreach ($aggregate as $name => $class) {
+            if (!self::keepsContract($name, $class, AggregateFunction::class, ScalarFunction::class)) {
+                return false;
+            }
+            /** @var class-string<AggregateFunction> $class */
+            self::$aggregate[$name] = $class;
+        }
+        return true;
+    }
+
+    /**
+     * Whether a class of the cache is what {@see register()} accepts under
+     * that name: an existing class of the given kind and not of the other,
+     * whose `name()` is the name it is registered under.
+     *
      * @param class-string $kind
      * @param class-string $other
      */
-    private static function keepsContract(array $map, string $kind, string $other): bool
+    private static function keepsContract(string $name, string $class, string $kind, string $other): bool
     {
-        foreach ($map as $name => $class) {
-            try {
-                $interfaces = class_exists($class) ? class_implements($class) : false;
-                if ($interfaces === false || !isset($interfaces[$kind]) || isset($interfaces[$other])) {
-                    return false;
-                }
-                /** @var class-string<ScalarFunction|AggregateFunction> $class */
-                if (strtoupper($class::name()) !== $name) {
-                    return false;
-                }
-            } catch (\Throwable) {
+        try {
+            $interfaces = class_exists($class) ? class_implements($class) : false;
+            if ($interfaces === false || !isset($interfaces[$kind]) || isset($interfaces[$other])) {
                 return false;
             }
+            /** @var class-string<ScalarFunction|AggregateFunction> $class */
+            return strtoupper($class::name()) === $name;
+        } catch (\Throwable) {
+            return false;
         }
-        return true;
     }
 
     /**

@@ -268,6 +268,67 @@ foreach ([' . var_export($planted, true) . ', ' . var_export($fresh, true) . '] 
         $this->assertSame([], glob($fresh . '/*'));
     }
 
+    public function testNameThatAsksTheRegistryWorksFromTheNeonFilesAndFromTheCache(): void
+    {
+        // A function of a loadConfig() file whose name() asks for LOWER, run as two
+        // processes: the first builds the registry from the neon files and writes the
+        // cache, the second reads it.
+        $neon = $this->tmpDir . '/reentrant.neon';
+        file_put_contents($neon, "scalar:\n    - ReentrantNameFunction\n");
+        $autoload = realpath(__DIR__ . '/../../vendor/autoload.php');
+        $this->assertIsString($autoload);
+        $script = $this->tmpDir . '/reentrant.php';
+        file_put_contents($script, '<?php
+require ' . var_export($autoload, true) . ';
+use FQL\Functions\FunctionRegistry;
+final class ReentrantNameFunction implements \FQL\Functions\Core\ScalarFunction
+{
+    public static function name(): string { return FunctionRegistry::has("LOWER") ? "REENTRANT" : "NO_LOWER"; }
+    public static function execute(mixed $value): string { return (string) $value; }
+}
+final class ReentrantExtraFunction implements \FQL\Functions\Core\ScalarFunction
+{
+    public static function name(): string { return "REENTRANT_EXTRA"; }
+    public static function execute(mixed $value): string { return (string) $value; }
+}
+FunctionRegistry::setCacheDir(' . var_export($this->tmpDir, true) . ');
+FunctionRegistry::loadConfig(' . var_export($neon, true) . ');
+echo json_encode([
+    FunctionRegistry::getScalar("REENTRANT"),
+    FunctionRegistry::has("NO_LOWER"),
+    FunctionRegistry::has("REENTRANT_EXTRA"),
+    FunctionRegistry::getScalar("LOWER"),
+]);
+');
+        $run = function () use ($script): string {
+            $output = [];
+            exec(
+                escapeshellarg(PHP_BINARY) . ' -d memory_limit=256M ' . escapeshellarg($script) . ' 2>&1',
+                $output,
+                $exitCode
+            );
+            $this->assertSame(0, $exitCode, implode("\n", $output));
+            return implode("\n", $output);
+        };
+
+        $this->assertSame(
+            json_encode(['ReentrantNameFunction', false, false, Lower::class]),
+            $run(),
+            'First bootstrap, from the neon files'
+        );
+        $payload = $this->readPayload();
+        $this->assertSame([$this->builtinNeon(), $neon], $payload['sources']);
+        $this->assertSame('ReentrantNameFunction', $payload['scalar']['REENTRANT']);
+
+        // A valid entry only the cache has shows that the second process reads it.
+        $this->writePayload(self::withScalar($payload, 'REENTRANT_EXTRA', 'ReentrantExtraFunction'));
+        $this->assertSame(
+            json_encode(['ReentrantNameFunction', false, true, Lower::class]),
+            $run(),
+            'Second bootstrap, from the cache'
+        );
+    }
+
     public function testCacheFileWritableByOthersIsNotRead(): void
     {
         FunctionRegistry::has('LOWER');
