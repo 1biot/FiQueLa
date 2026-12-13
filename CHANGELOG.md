@@ -6,7 +6,8 @@
 > the function registry cache is a JSON file that is never run, a SELECT alias in WHERE
 > throws instead of matching nothing, `into()` writes columns with integer keys and refuses
 > XML names that would merge, and a path next to a base path is resolved as the file system
-> resolves it, an absolute one included. Results that were right before do not change.
+> resolves it, an absolute one included, and a failed `into()` leaves no file behind. Results
+> that were right before do not change.
 
 ### Changed
 
@@ -43,9 +44,8 @@
   is no longer used.
 - **The function registry cache needs `ext-posix` and is not used on Windows.** Without the
   owner of the cache file it cannot be trusted, so the registry is built from the neon files
-  in every process there. `ext-posix`
-  (`posix_geteuid()`) is now in `suggest`. Reading the cache loads every function class
-  it lists, to check it.
+  in every process there. `ext-posix` (`posix_geteuid()`) is now in `suggest`. Reading the
+  cache loads every function class it lists, to check it.
 - **`Interface\Writer::write()` takes `array<int|string, mixed>`** (it was documented as
   `array<string, mixed>`): every writer names a column with an integer key by the key as
   text.
@@ -65,10 +65,12 @@
   cannot be checked, there is no cache. Once the file is trusted, every class it lists must
   be what `register()` accepts under that name (a function of its kind, not of the other,
   whose `name()` is the name), otherwise the registry is built from the neon files too. The
-  cache is written to a temporary file in the same
-  folder and renamed over the old one, so no process reads a half-written file and a
-  symlink in its place is replaced instead of written through (it overwrote the file it
-  pointed to).
+  classes are checked and added one by one, scalars first, as the neon files add them, so a
+  `name()` that asks the registry (`FunctionRegistry::has('LOWER')`) gets an answer from the
+  functions added so far instead of starting another bootstrap. The cache is written to a
+  temporary file in the same folder and renamed over the old one, so no process reads a
+  half-written file and a symlink in its place is replaced instead of written through (it
+  overwrote the file it pointed to).
 - **`into()` dropped columns with integer keys.** It passed only string keys to the writer,
   so a CSV read with `useHeader: "0"` (keys 0, 1, …) was written as empty rows (`[[], [],
   …]`). Every column is written now, named by its key as text: JSON and NDJSON write objects
@@ -95,11 +97,12 @@
   `shortcut/../data.json` read `data.json` next to `shortcut` instead of
   `current/data.json`. The file system resolves the path now, each `..` after the symlink
   before it, for relative and absolute paths, and the result must lie inside the resolved
-  base. A file that does not exist yet (an INTO target) is the resolved path of its nearest
-  existing folder and the rest; when a `..` in the rest leads back to existing folders
-  (`missing/../linked/out.csv`), those are resolved too, so a symlink there is followed
-  before the check and the writer gets a path without symlinks. Paths without a symlink
-  before `..`, and queries without a base path, are unchanged.
+  base. A file that does not exist yet (an INTO target) is resolved part by part in the same
+  order, a part that does not exist being a folder the write creates: with `linked` a link
+  to `real/nested`, `missing/../linked/../out.csv` is `real/out.csv` whether or not
+  `missing` exists. The path checked against the base is the path handed to the writer,
+  without symlinks. Paths without a symlink before `..`, and queries without a base path,
+  are unchanged.
 - **INTO wrote through a symlink to a missing file outside the base path.** A target that
   did not exist was checked as its nearest existing folder, so with base path `/b` and
   `/b/out.csv` a symlink to `/elsewhere/new.csv`, `INTO csv(out.csv)` passed the check and
@@ -108,6 +111,16 @@
   throws `PathOutsideBaseException`, inside the target is the file it points to. A source
   that is such a symlink is outside or not found the same way, and a symlink loop is
   refused as outside.
+- **A failed `into()` left a complete-looking file that blocked the next export.** The writer
+  was closed in a `finally` block, also after an error while reading or writing a row, so
+  the target kept the rows written so far as valid JSON or closed XML, and the corrected
+  query on the same path threw `FileAlreadyExistsException`. The rows go to a hidden
+  temporary file in the target's folder now (`.fiquela-<random>.tmp`), and the target
+  appears only after every row is written and the writer is closed; it is moved there
+  without replacing a file that appeared meanwhile. On an error the original exception is
+  passed on, and the temporary file and the folders this export created (when empty) are
+  removed. Rows still stream to the file, and an existing target is still refused before
+  anything is written.
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.

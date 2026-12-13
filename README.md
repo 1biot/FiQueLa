@@ -279,6 +279,9 @@ WHERE price > 100
 ### Export with INTO
 
 Write query results directly to a file. Directories are created automatically; existing files are never silently overwritten.
+The rows are written to a hidden temporary file in the target's folder (`.fiquela-<random>.tmp`), and the target
+appears only once all of them are written. When the query fails, nothing of it is left: neither the temporary file
+nor the folders it created, so the corrected query can write the same file.
 
 ```sql
 -- filter and export to a different format
