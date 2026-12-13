@@ -91,33 +91,36 @@ class IntoFailureTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string, string}>
+     * @return iterable<string, array{string, string, string}>
      */
-    public static function jsonFormats(): iterable
+    public static function textFormats(): iterable
     {
-        yield 'ndjson' => ['ndjson', 'out/cafes.ndjson'];
-        yield 'json' => ['json', 'out/cafes.json'];
+        yield 'ndjson' => ['ndjson', 'out/cafes.ndjson', 'Cannot write row 2 as JSON: Malformed UTF-8'];
+        yield 'json' => ['json', 'out/cafes.json', 'Cannot write the rows as JSON: Malformed UTF-8'];
+        yield 'xml' => ['xml', 'out/cafes.xml', 'Cannot write XML: the text of <name> is not valid UTF-8'];
     }
 
-    #[DataProvider('jsonFormats')]
-    public function testARowThatIsNotValidJsonFailsTheWholeExport(string $format, string $target): void
+    #[DataProvider('textFormats')]
+    public function testARowThatIsNotUtf8FailsTheWholeExport(string $format, string $target, string $message): void
     {
         mkdir($this->dir . '/out');
         try {
             $this->export(sprintf('SELECT id, name FROM csv(cafes.csv) INTO %s(%s)', $format, $target));
             $this->fail('Expected UnexpectedValueException');
         } catch (UnexpectedValueException $e) {
-            $this->assertStringContainsString('Malformed UTF-8', $e->getMessage());
+            $this->assertStringContainsString($message, $e->getMessage());
         }
         $this->assertFileDoesNotExist($this->dir . '/' . $target);
         $this->assertSame([], $this->filesIn($this->dir . '/out'));
 
-        // With the encoding of the file every row is written.
-        $this->export(sprintf('SELECT id, name FROM csv(cafes.csv, "windows-1250") INTO %s(%s)', $format, $target));
-        $content = (string) file_get_contents($this->dir . '/' . $target);
-        $rows = $format === 'ndjson'
-            ? array_map(fn (string $line): mixed => json_decode($line, true), explode("\n", trim($content)))
-            : json_decode($content, true);
+        // With the encoding of the file every row is written, and reads back.
+        $written = $this->export(
+            sprintf('SELECT id, name FROM csv(cafes.csv, "windows-1250") INTO %s(%s)', $format, $target)
+        );
+        $rows = iterator_to_array(
+            Provider::compile(sprintf('SELECT id, name FROM %s', $written), $this->dir)->toQuery()->execute()->fetchAll(),
+            false
+        );
         $this->assertSame(
             [['id' => '1', 'name' => 'Lelit'], ['id' => '2', 'name' => 'Café'], ['id' => '3', 'name' => 'Hario']],
             $rows
@@ -259,12 +262,17 @@ echo json_encode($report, JSON_UNESCAPED_SLASHES);
         $this->assertSame(['keys.xml'], $this->filesIn($this->dir . '/out'));
     }
 
-    private function export(string $sql): void
+    /**
+     * @return FileQuery the written file, as into() returns it
+     */
+    private function export(string $sql): FileQuery
     {
         $query = Provider::compile($sql, $this->dir)->toQuery();
         $into = $query->getInto();
         $this->assertInstanceOf(FileQuery::class, $into);
-        $query->execute()->into($into);
+        $written = $query->execute()->into($into);
+        $this->assertInstanceOf(FileQuery::class, $written);
+        return $written;
     }
 
     /**

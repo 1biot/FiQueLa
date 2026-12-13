@@ -3,6 +3,7 @@
 namespace Stream;
 
 use FQL\Exception\InvalidArgumentException;
+use FQL\Exception\UnexpectedValueException;
 use FQL\Query\FileQuery;
 use FQL\Query\Provider;
 use FQL\Stream\Writers\XmlWriter;
@@ -190,6 +191,74 @@ class XmlWriterTest extends TestCase
         $xml = simplexml_load_file($this->target);
         $this->assertNotFalse($xml);
         $this->assertCount($written, $xml->ITEM);
+    }
+
+    /**
+     * @return array<string, array{array<int|string, mixed>, string}>
+     */
+    public static function textXmlCannotHold(): array
+    {
+        return [
+            'text not UTF-8' => [['name' => "Caf\xE9"], 'the text of <name> is not valid UTF-8'],
+            'attribute not UTF-8' => [
+                ['price' => ['@attributes' => ['cur' => "\xE9"], 'value' => 1]],
+                'the attribute cur of <price> is not valid UTF-8',
+            ],
+            'value next to attributes' => [
+                ['price' => ['@attributes' => ['cur' => 'EUR'], 'value' => "1\xE9"]],
+                'the text of <price> is not valid UTF-8',
+            ],
+            'nested element' => [['info' => ['note' => "a\xFFb"]], 'the text of <note> is not valid UTF-8'],
+            'item of a list' => [['tag' => ['ok', "b\xE9"]], 'the text of <tag> is not valid UTF-8'],
+            'item of a list in a list' => [['matrix' => [["\xE9"]]], 'the text of <item> is not valid UTF-8'],
+            'surrogate' => [['name' => "a\xED\xA0\x80b"], 'the text of <name> is not valid UTF-8'],
+            'control character' => [['name' => "a\x01b"], 'the text of <name> holds U+0001'],
+            'vertical tab' => [['name' => "a\x0Bb"], 'the text of <name> holds U+000B'],
+            'U+FFFE' => [['name' => "a\u{FFFE}"], 'the text of <name> holds U+FFFE'],
+            'object that is not JSON' => [
+                ['data' => (object) ['v' => "\xE9"]],
+                'the value of <data> cannot be written as JSON: Malformed UTF-8',
+            ],
+        ];
+    }
+
+    /**
+     * @param array<int|string, mixed> $row
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('textXmlCannotHold')]
+    public function testTextXmlCannotHoldThrowsBeforeTheRowIsWritten(array $row, string $message): void
+    {
+        $writer = new XmlWriter(new FileQuery(sprintf('xml(%s).SHOP.ITEM', $this->target)));
+        $writer->write(['id' => 1]);
+        try {
+            $writer->write(['id' => 2] + $row);
+            $this->fail('Expected UnexpectedValueException');
+        } catch (UnexpectedValueException $e) {
+            $this->assertStringContainsString('Cannot write XML: ' . $message, $e->getMessage());
+        }
+        $writer->write(['id' => 3]);
+        $writer->close();
+
+        // The file is well-formed and holds the other rows whole.
+        $xml = simplexml_load_file($this->target);
+        $this->assertNotFalse($xml);
+        $ids = [];
+        foreach ($xml->ITEM as $item) {
+            $ids[] = (string) $item->id;
+        }
+        $this->assertSame(['1', '3'], $ids);
+    }
+
+    public function testTextXmlHoldsIsWritten(): void
+    {
+        $text = "tab\tnew\nline \u{D7FF}\u{E000}\u{FFFD}\u{10000}\u{10FFFF} čaj <&>";
+        $this->write([['name' => $text, 'price' => ['@attributes' => ['cur' => 'č€'], 'value' => 'é']]]);
+
+        $xml = simplexml_load_file($this->target);
+        $this->assertNotFalse($xml);
+        $this->assertSame($text, (string) $xml->ITEM->name);
+        $this->assertSame('č€', (string) $xml->ITEM->price['cur']);
+        $this->assertSame('é', (string) $xml->ITEM->price);
     }
 
     public function testDistinctNamesAndRepeatedListElementsAreWritten(): void

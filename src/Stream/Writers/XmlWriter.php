@@ -3,6 +3,7 @@
 namespace FQL\Stream\Writers;
 
 use FQL\Exception\InvalidArgumentException;
+use FQL\Exception\UnexpectedValueException;
 use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
 
@@ -27,6 +28,12 @@ use FQL\Query\FileQuery;
  * the same name (`0` and `field_0`, `a b` and `a_b`) would read back as one field, so
  * such a row throws {@see InvalidArgumentException} before any of it is written; so do
  * two attributes of one element.
+ *
+ * Text and attribute values must be valid UTF-8 made of characters XML 1.0 can hold
+ * (not the control characters below U+0020 other than tab, line feed and carriage
+ * return, nor U+FFFE and U+FFFF); otherwise the file would not be XML a parser reads.
+ * Such a row throws {@see UnexpectedValueException} before any of it is written, as
+ * does an object whose value cannot be written as JSON.
  */
 class XmlWriter implements Writer
 {
@@ -41,6 +48,9 @@ class XmlWriter implements Writer
 
     /** XML 1.0 NameChar without `:` (regex character-class body, /u). */
     private const NAME_CHAR = self::NAME_START_CHAR . '\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}';
+
+    /** A character XML 1.0 cannot hold (the complement of Char, /u). */
+    private const NOT_XML_CHAR = '/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u';
 
     private \XMLWriter $writer;
     private string $rootElement;
@@ -64,10 +74,12 @@ class XmlWriter implements Writer
 
     /**
      * @param array<int|string, mixed> $row
+     * @throws InvalidArgumentException when two keys of one element get the same XML name
+     * @throws UnexpectedValueException when a value is not text XML can hold
      */
     public function write(array $row): void
     {
-        $this->assertDistinctNames($row, true);
+        $this->assertWritable($row, $this->rowElement, true);
         $this->writeElement($this->rowElement, $row, true);
     }
 
@@ -127,7 +139,7 @@ class XmlWriter implements Writer
             foreach ($attributes as $attribute => $attributeValue) {
                 $this->writer->writeAttribute(
                     $this->sanitizeElementName((string) $attribute),
-                    $this->scalarText($attributeValue)
+                    $this->scalarText($attributeValue) ?? ''
                 );
             }
             unset($value[self::ATTRIBUTES_KEY]);
@@ -146,35 +158,45 @@ class XmlWriter implements Writer
     }
 
     /**
-     * Walks `$value` as {@see writeElement()} writes it and throws when two keys of one
-     * element are written under the same name.
+     * Walks `$value` as {@see writeElement()} writes it and throws when it cannot be
+     * written as XML that reads back as it is: two keys of one element under the same
+     * name, or a value that is not text XML can hold.
      *
      * @param array<int|string, mixed> $value
+     * @param string $name the XML name of the element `$value` is written in
      * @param bool $row the value is a row: its keys are column names, even 0, 1, …
      * @throws InvalidArgumentException
+     * @throws UnexpectedValueException
      */
-    private function assertDistinctNames(array $value, bool $row): void
+    private function assertWritable(array $value, string $name, bool $row): void
     {
         if (!$row && array_is_list($value)) {
             // `<item>` elements, one per item.
-            $this->assertDistinctNamesInside($value);
+            $this->assertItemsWritable($value, self::LIST_ITEM_ELEMENT);
             return;
         }
 
         $attributes = $value[self::ATTRIBUTES_KEY] ?? null;
         if (is_array($attributes) && $attributes !== [] && !array_is_list($attributes)) {
             $this->assertDistinctKeys($attributes, 'the attribute %s');
+            foreach ($attributes as $attribute => $attributeValue) {
+                $this->assertText($attributeValue, $name, $this->sanitizeElementName((string) $attribute));
+            }
             unset($value[self::ATTRIBUTES_KEY]);
             if (array_keys($value) === [self::VALUE_KEY] && !is_array($value[self::VALUE_KEY])) {
+                $this->assertText($value[self::VALUE_KEY], $name);
                 return;
             }
         }
 
         $this->assertDistinctKeys($value, '<%s>');
-        foreach ($value as $child) {
-            if (is_array($child)) {
+        foreach ($value as $key => $child) {
+            $childName = $this->sanitizeElementName((string) $key);
+            if (is_array($child) && array_is_list($child)) {
                 // A list repeats one element per item.
-                array_is_list($child) ? $this->assertDistinctNamesInside($child) : $this->assertDistinctNames($child, false);
+                $this->assertItemsWritable($child, $childName);
+            } else {
+                $this->assertElementWritable($child, $childName);
             }
         }
     }
@@ -182,12 +204,55 @@ class XmlWriter implements Writer
     /**
      * @param list<mixed> $items
      */
-    private function assertDistinctNamesInside(array $items): void
+    private function assertItemsWritable(array $items, string $name): void
     {
         foreach ($items as $item) {
-            if (is_array($item)) {
-                $this->assertDistinctNames($item, false);
-            }
+            $this->assertElementWritable($item, $name);
+        }
+    }
+
+    private function assertElementWritable(mixed $value, string $name): void
+    {
+        if (is_array($value)) {
+            $this->assertWritable($value, $name, false);
+        } else {
+            $this->assertText($value, $name);
+        }
+    }
+
+    /**
+     * @param string $element the XML name of the element the value is written in
+     * @param string|null $attribute the XML name of the attribute, for an attribute value
+     * @throws UnexpectedValueException when the value is not valid UTF-8, holds a
+     *     character XML 1.0 cannot hold, or is an object that cannot be written as JSON
+     */
+    private function assertText(mixed $value, string $element, ?string $attribute = null): void
+    {
+        $place = $attribute === null
+            ? sprintf('the text of <%s>', $element)
+            : sprintf('the attribute %s of <%s>', $attribute, $element);
+        $text = $this->scalarText($value);
+        if ($text === null) {
+            throw new UnexpectedValueException(sprintf(
+                'Cannot write XML: %s cannot be written as JSON: %s',
+                $attribute === null ? sprintf('the value of <%s>', $element) : $place,
+                json_last_error_msg()
+            ));
+        }
+
+        $found = preg_match(self::NOT_XML_CHAR, $text, $match);
+        if ($found === false) {
+            throw new UnexpectedValueException(sprintf(
+                'Cannot write XML: %s is not valid UTF-8; read the source with its encoding',
+                $place
+            ));
+        }
+        if ($found === 1) {
+            throw new UnexpectedValueException(sprintf(
+                'Cannot write XML: %s holds U+%04X, a character XML 1.0 cannot hold',
+                $place,
+                mb_ord($match[0], 'UTF-8')
+            ));
         }
     }
 
@@ -217,10 +282,14 @@ class XmlWriter implements Writer
 
     private function writeText(mixed $value): void
     {
-        $this->writer->text($this->scalarText($value));
+        $this->writer->text($this->scalarText($value) ?? '');
     }
 
-    private function scalarText(mixed $value): string
+    /**
+     * The text of a value: a scalar as text, `null` empty, an object as its string or
+     * as JSON; `null` when it cannot be written as JSON.
+     */
+    private function scalarText(mixed $value): ?string
     {
         if (is_scalar($value) || $value === null) {
             return (string) ($value ?? '');
@@ -230,7 +299,7 @@ class XmlWriter implements Writer
         }
 
         $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        return $encoded === false ? '' : $encoded;
+        return $encoded === false ? null : $encoded;
     }
 
     /**
