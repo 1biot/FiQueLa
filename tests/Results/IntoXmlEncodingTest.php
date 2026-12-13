@@ -43,7 +43,8 @@ class IntoXmlEncodingTest extends TestCase
         // Several parts of about 64 KB while the rows come, and the rest on close.
         $this->assertGreaterThan(3 * 65536, strlen($bytes));
         $text = mb_convert_encoding($bytes, 'UTF-8', 'UTF-16');
-        $this->assertMatchesRegularExpression('/^\x{FEFF}?<\?xml version="1\.0" encoding="UTF-16"\?>/u', $text);
+        // libxml 2.9 writes the name of the encoding in capitals, 2.15 as given; XML ignores case there.
+        $this->assertMatchesRegularExpression('/^\x{FEFF}?<\?xml version="1\.0" encoding="utf-16"\?>/iu', $text);
         $this->assertStringEndsWith("</rows>\n", $text);
 
         $xml = simplexml_load_file($target);
