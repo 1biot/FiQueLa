@@ -15,7 +15,9 @@ use FQL\Query\FileQuery;
  * opening it would: each `..` after the symlink before it, so with `shortcut` a link to
  * `current/products`, `shortcut/../data.json` is `current/data.json`. The result must
  * lie inside the resolved base path. A file that does not exist yet (an INTO target) is
- * the resolved path of its nearest existing folder and the rest as written.
+ * the resolved path of its nearest existing folder and the rest as written; a symlink
+ * to a missing file or folder is followed to where it points, since writing through it
+ * creates its target.
  */
 class FileQueryPathValidator
 {
@@ -37,7 +39,7 @@ class FileQueryPathValidator
 
         $requestedPath = self::requestedPath($resolvedBasePath, $fileQuery->file);
         $resolvedPath = $mustExist
-            ? realpath($requestedPath)
+            ? self::realPath($requestedPath)
             : self::resolveFromNearestExisting($requestedPath);
 
         if ($resolvedPath === false) {
@@ -75,14 +77,31 @@ class FileQueryPathValidator
     }
 
     /**
+     * `realpath()`, false also when its result is still a symlink: PHP returns one for
+     * a symlink loop reached through another symlink (`/var` → `/private/var` on macOS).
+     */
+    private static function realPath(string $path): string|false
+    {
+        $resolved = realpath($path);
+        return $resolved === false || is_link($resolved) ? false : $resolved;
+    }
+
+    /** As many symlinks as Linux follows in one path; more, or a loop, is refused. */
+    private const MAX_SYMLINKS = 40;
+
+    /**
      * The path with its longest existing part resolved by the file system (symlinks,
      * `.` and `..`) and the rest, which does not exist yet, appended and normalized;
-     * false when no part of it exists (another drive).
+     * false when no part of it exists (another drive), or it runs through a symlink
+     * loop.
+     *
+     * A symlink to something that does not exist (yet) counts as existing: writing
+     * through it creates the file it points to, so the path continues at its target.
      */
-    private static function resolveFromNearestExisting(string $path): string|false
+    private static function resolveFromNearestExisting(string $path, int $links = 0): string|false
     {
         $existing = $path;
-        while (!file_exists($existing)) {
+        while (!file_exists($existing) && !is_link($existing)) {
             $parent = dirname($existing);
             if ($parent === $existing) {
                 return false;
@@ -90,11 +109,20 @@ class FileQueryPathValidator
             $existing = $parent;
         }
 
-        $resolved = realpath($existing);
-        if ($resolved === false) {
-            return false;
-        }
         $rest = substr($path, strlen($existing));
+        $resolved = self::realPath($existing);
+        if ($resolved === false) {
+            // A symlink to a missing target: continue where it points, relative to its folder.
+            $target = $links < self::MAX_SYMLINKS ? @readlink($existing) : false;
+            if ($target === false || $target === '') {
+                return false;
+            }
+            if (!self::isAbsolutePath($target)) {
+                $target = dirname($existing) . DIRECTORY_SEPARATOR . $target;
+            }
+            return self::resolveFromNearestExisting($target . $rest, $links + 1);
+        }
+
         return trim($rest, '\\/') === ''
             ? $resolved
             : self::normalizePath($resolved . DIRECTORY_SEPARATOR . $rest);

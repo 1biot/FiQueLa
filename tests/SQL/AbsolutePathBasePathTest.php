@@ -123,6 +123,18 @@ class AbsolutePathBasePathTest extends TestCase
         Provider::compile(sprintf('SELECT id FROM json(%s/away/../products.json)', $this->base), $this->base)->toQuery();
     }
 
+    public function testIntoThroughASymlinkToAMissingFileOutsideThrows(): void
+    {
+        // base/ids.csv points to a file outside that does not exist yet.
+        symlink($this->dir . '/escaped.csv', $this->base . '/ids.csv');
+        try {
+            Provider::compile('SELECT id FROM json(products.json) INTO csv(ids.csv)', $this->base)->toQuery();
+            $this->fail('Expected PathOutsideBaseException');
+        } catch (PathOutsideBaseException) {
+            $this->assertFileDoesNotExist($this->dir . '/escaped.csv');
+        }
+    }
+
     public function testLintReadsAbsolutePathsAgainstTheBase(): void
     {
         $sql = sprintf(

@@ -210,6 +210,65 @@ class FileQueryPathValidatorTest extends TestCase
         FileQueryPathValidator::validate(new FileQuery('json(shortcut/../missing.json)'), $this->basePath);
     }
 
+    public function testTargetThatIsASymlinkToAMissingFileOutsideIsOutside(): void
+    {
+        // Writing to base/out.csv would create the file the link points to.
+        $outside = $this->basePath . '-outside';
+        mkdir($outside);
+        symlink($outside . '/escaped.csv', $this->basePath . '/out.csv');
+        try {
+            FileQueryPathValidator::validate(new FileQuery('csv(out.csv)'), $this->basePath, false);
+            $this->fail('Expected PathOutsideBaseException');
+        } catch (PathOutsideBaseException) {
+            $this->assertFileDoesNotExist($outside . '/escaped.csv');
+        } finally {
+            $this->removeDirectory($outside);
+        }
+    }
+
+    public function testTargetUnderASymlinkToAMissingFolderOutsideIsOutside(): void
+    {
+        symlink($this->basePath . '-missing/dir', $this->basePath . '/away');
+        $this->expectException(PathOutsideBaseException::class);
+        FileQueryPathValidator::validate(new FileQuery('csv(away/sub/out.csv)'), $this->basePath, false);
+    }
+
+    public function testSourceThatIsASymlinkToAMissingFileOutsideIsOutside(): void
+    {
+        symlink($this->basePath . '-missing/data.json', $this->basePath . '/gone.json');
+        $this->expectException(PathOutsideBaseException::class);
+        FileQueryPathValidator::validate(new FileQuery('json(gone.json)'), $this->basePath);
+    }
+
+    public function testTargetThatIsASymlinkToAMissingFileInsideIsWhereItPoints(): void
+    {
+        // Relative and absolute link targets, the second through another link.
+        symlink('input/later.csv', $this->basePath . '/later.csv');
+        symlink($this->basePath . '/later.csv', $this->basePath . '/chain.csv');
+        $expected = implode(DIRECTORY_SEPARATOR, [realpath($this->basePath), 'input', 'later.csv']);
+
+        foreach (['later.csv', 'chain.csv'] as $file) {
+            $validated = FileQueryPathValidator::validate(new FileQuery(sprintf('csv(%s)', $file)), $this->basePath, false);
+            $this->assertSame($expected, $validated->file, $file);
+        }
+        // A missing source there is not found, not outside.
+        $this->expectException(PathNotFoundException::class);
+        FileQueryPathValidator::validate(new FileQuery('json(later.csv)'), $this->basePath);
+    }
+
+    public function testSymlinkLoopIsRefused(): void
+    {
+        symlink($this->basePath . '/b.csv', $this->basePath . '/a.csv');
+        symlink($this->basePath . '/a.csv', $this->basePath . '/b.csv');
+        try {
+            FileQueryPathValidator::validate(new FileQuery('csv(a.csv)'), $this->basePath, false);
+            $this->fail('Expected PathOutsideBaseException for the target');
+        } catch (PathOutsideBaseException) {
+        }
+        $this->expectException(PathOutsideBaseException::class);
+        FileQueryPathValidator::validate(new FileQuery('csv(b.csv)'), $this->basePath);
+    }
+
     public function testRelativePathsAreJoinedToTheBaseAsBefore(): void
     {
         $base = $this->basePath . '/input';

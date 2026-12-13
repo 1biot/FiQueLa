@@ -91,6 +91,14 @@
   base. A file that does not exist yet (an INTO target) is the resolved path of its nearest
   existing folder and the rest as written. Paths without a symlink before `..`, and
   queries without a base path, are unchanged.
+- **INTO wrote through a symlink to a missing file outside the base path.** A target that
+  did not exist was checked as its nearest existing folder, so with base path `/b` and
+  `/b/out.csv` a symlink to `/elsewhere/new.csv`, `INTO csv(out.csv)` passed the check and
+  created `/elsewhere/new.csv`. A symlink to something that does not exist (yet) is
+  followed now, to where writing through it would create the file: outside the base it
+  throws `PathOutsideBaseException`, inside the target is the file it points to. A source
+  that is such a symlink is outside or not found the same way, and a symlink loop is
+  refused as outside.
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.
