@@ -65,15 +65,6 @@ composer require 1biot/fiquela
 Requires PHP 8.2+ with `ext-fileinfo`, `ext-json`,  `ext-mbstring`, `ext-xmlreader`, `ext-libxml` and
 `ext-iconv`.
 
-The list of functions is cached in a JSON file, `fiquela-functions.cache.json`: in the folder set by
-`FunctionRegistry::setCacheDir()`, else in the library folder if it is writable, else in a private folder of
-the current user in the system temp directory (`fiquela-<uid>`, permissions `0700`). The cache needs `ext-posix` to
-check who owns the file and is not used on Windows; without it the list is read from the neon files in every
-process. The file is data, never run as code. It is ignored, and the list is read from the neon files again, when
-it is a symlink, belongs to another user, may be written by others or holds anything but the list as the library
-writes it, a class that is not the function it is listed as included. The PHP cache file of 3.10.0 and older
-(`fiquela-functions.compiled.php`) is no longer read and can be deleted.
-
 Reading Parquet files is optional and needs PHP 8.3+ with `ext-bcmath` and `ext-zlib`. The native
 [`flow-php/arrow-ext`](https://flow-php.com/documentation/components/extensions/arrow-ext/) extension, when loaded,
 makes it faster:
@@ -222,19 +213,7 @@ FROM csv(items.csv).*
 GROUP BY brand
 HAVING COUNT(*) > 1
 ORDER BY MAX(price) DESC
-
--- a SELECT alias in HAVING, also without GROUP BY
-SELECT id, LOWER(brand) AS b
-FROM csv(items.csv).*
-HAVING b != "unknown"
 ```
-
-`WHERE` runs before `SELECT`, so it cannot read a SELECT alias, as in SQL: reading an alias in `WHERE` throws
-`QueryLogicException`. Repeat the alias's expression in `WHERE` (`WHERE LOWER(brand) != "unknown"`), or filter by
-the alias in `HAVING`. A source column with the same name as an alias is read as any column; in a source without a
-fixed set of columns (JSON, XML, …) a row without that field throws when the name is read, so a `CASE` branch that
-is not taken does not. Names follow the rules of field access: `` `b` `` is the alias `b`, `` `b.label` `` the alias
-``AS `b.label` ``, and `WHERE info.price` reads the path of the source even when `AS info.price` is selected.
 
 FQL joins the conditions of a group from left to right: `a OR b AND c` means `(a OR b) AND c`, not `a OR (b AND c)` as in SQL. Use parentheses when you mix `AND` and `OR`; the linter warns about it (`mixed-and-or`).
 
@@ -279,15 +258,6 @@ WHERE price > 100
 ### Export with INTO
 
 Write query results directly to a file. Directories are created automatically; existing files are never silently overwritten.
-The rows are written to a hidden temporary file in the target's folder (`.fiquela-<random>.tmp`), and the target
-appears only once all of them are written. It is created with `link()`, which never replaces a file another process
-created meanwhile, so the folder must be on a file system with hard links and `link()` must not be disabled. When the
-query fails, nothing of it is left: neither the temporary file nor the folders it created, so the corrected query can
-write the same file. A write that fails, as on a full disk, fails the query in every format. The target's path is
-resolved as the file system resolves it, each `..` after the part before it, and a `file://` URL is the path PHP opens
-for it. With the PHP API, `into()` returns the file query of the file written, and a target that is a stream
-(`into('csv("php://output")')`, a stream wrapper) is written directly, row by row: it is refused as existing only when
-the stream can tell, and a failed query leaves in it what was written.
 
 ```sql
 -- filter and export to a different format
@@ -303,17 +273,6 @@ SELECT * FROM json(data.json).root.items INTO xlsx(data.xlsx).Sheet1.A1
 ```
 
 Supported output formats: **CSV**, **JSON**, **NDJSON**, **XML**, **XLSX**, **ODS**.
-
-Columns with integer keys, as a CSV read with `useHeader: "0"` has them, are named by the key as text: JSON and
-NDJSON write objects with the keys `"0"`, `"1"`, …, CSV, XLSX and ODS the header `0,1,…`. An XML name cannot start
-with a digit, so the column `0` is the element `<field_0>`; the writer prepends `field_` to every name that does not
-start with a letter or `_`, and writes other characters that may not be in a name as `_`. Two columns that would get
-the same element name (`0` next to `field_0`, `a b` next to `a_b`) would read back as one field, so such a row
-throws `InvalidArgumentException` before any of it is written: give one of them a different alias.
-
-Text written to JSON, NDJSON and XML must be valid UTF-8: read a source in another encoding with its encoding
-(`csv(data.csv, "windows-1250")`). XML also cannot hold control characters other than tab, line feed and carriage
-return. A row with such text throws `UnexpectedValueException` and the export leaves no file.
 
 ### Functions
 
