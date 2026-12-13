@@ -66,9 +66,9 @@ class FileQueryPathValidatorTest extends TestCase
         FileQueryPathValidator::validate($fileQuery, $this->basePath . '/missing-base');
     }
 
-    public function testNormalizePathSupportsWindowsLikePaths(): void
+    public function testWindowsLikePathsAreResolvedForWriting(): void
     {
-        $method = new \ReflectionMethod(FileQueryPathValidator::class, 'normalizePath');
+        $method = new \ReflectionMethod(FileQueryPathValidator::class, 'resolveForWriting');
 
         /** @var string $normalized */
         $normalized = $method->invoke(null, 'c:\\tmp\\folder\\..\\output\\file.csv');
@@ -275,6 +275,21 @@ class FileQueryPathValidatorTest extends TestCase
         }
     }
 
+    public function testEachDotDotAppliesToThePathResolvedSoFar(): void
+    {
+        // base/linked -> base/input/deep: linked/.. is input, not the base.
+        mkdir($this->basePath . '/input/deep');
+        symlink($this->basePath . '/input/deep', $this->basePath . '/linked');
+        $expected = implode(DIRECTORY_SEPARATOR, [realpath($this->basePath), 'input', 'out.csv']);
+        foreach (['missing/../linked/../out.csv', 'linked/../out.csv', 'linked/../missing/../out.csv'] as $target) {
+            $this->assertSame(
+                $expected,
+                FileQueryPathValidator::validate(new FileQuery('csv(' . $target . ')'), $this->basePath, false)->file,
+                $target
+            );
+        }
+    }
+
     public function testSymlinkLoopIsRefused(): void
     {
         symlink($this->basePath . '/b.csv', $this->basePath . '/a.csv');
@@ -321,14 +336,13 @@ class FileQueryPathValidatorTest extends TestCase
     }
 
     /**
-     * The file system resolves `..` (after symlinks); without symlinks that is what
-     * normalizePath() gives, and what the part of an INTO target that does not exist
-     * yet becomes.
+     * A path with a drive letter, none of it existing (as on Linux and macOS), is
+     * resolved part by part like an INTO target.
      */
     #[\PHPUnit\Framework\Attributes\DataProvider('windowsPaths')]
     public function testWindowsPathsAgainstTheBase(string $base, string $file, string $requested, bool $inside): void
     {
-        $normalize = new \ReflectionMethod(FileQueryPathValidator::class, 'normalizePath');
+        $normalize = new \ReflectionMethod(FileQueryPathValidator::class, 'resolveForWriting');
         $requestedPath = new \ReflectionMethod(FileQueryPathValidator::class, 'requestedPath');
         $within = new \ReflectionMethod(FileQueryPathValidator::class, 'isPathWithinBase');
 

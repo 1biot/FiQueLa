@@ -6,6 +6,7 @@ use FQL\Exception\PathOutsideBaseException;
 use FQL\Query\FileQuery;
 use FQL\Sql\Lint\LintIssue;
 use FQL\Sql\Provider;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -171,6 +172,41 @@ class AbsolutePathBasePathTest extends TestCase
         } catch (PathOutsideBaseException) {
             $this->assertFileDoesNotExist($this->dir . '/away/ids.csv');
         }
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function missingFolderProvider(): iterable
+    {
+        yield 'missing folder does not exist' => [false];
+        yield 'missing folder exists' => [true];
+    }
+
+    #[DataProvider('missingFolderProvider')]
+    public function testEachDotDotAppliesToThePathResolvedSoFar(bool $missingExists): void
+    {
+        // base/linked -> base/real/nested: missing/.. is the base, linked is real/nested,
+        // and the second .. is real, whether or not the folder "missing" exists.
+        mkdir($this->base . '/real/nested', 0775, true);
+        symlink($this->base . '/real/nested', $this->base . '/linked');
+        if ($missingExists) {
+            mkdir($this->base . '/missing');
+        }
+        $expected = implode(DIRECTORY_SEPARATOR, [realpath($this->base), 'real', 'ids.csv']);
+
+        $query = Provider::compile(
+            'SELECT id FROM json(products.json) INTO csv(missing/../linked/../ids.csv)',
+            $this->base
+        )->toQuery();
+        $into = $query->getInto();
+        $this->assertInstanceOf(FileQuery::class, $into);
+        $this->assertSame($expected, $into->file);
+
+        $query->execute()->into($into);
+        $this->assertSame("id\n1\n2\n", file_get_contents($expected));
+        $this->assertFileDoesNotExist($this->base . '/ids.csv');
+        $this->assertSame($missingExists, is_dir($this->base . '/missing'));
     }
 
     public function testLintReadsAbsolutePathsAgainstTheBase(): void

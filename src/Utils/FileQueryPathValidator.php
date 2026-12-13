@@ -15,10 +15,10 @@ use FQL\Query\FileQuery;
  * opening it would: each `..` after the symlink before it, so with `shortcut` a link to
  * `current/products`, `shortcut/../data.json` is `current/data.json`. The result must
  * lie inside the resolved base path. A file that does not exist yet (an INTO target) is
- * the resolved path of its nearest existing folder and the rest; when the rest leads
- * back to existing folders (`missing/../linked`), those are resolved too, so the path
- * checked and handed to the writer has no symlink left. A symlink to a missing file or
- * folder is followed to where it points, since writing through it creates its target.
+ * resolved part by part in the same order, a part that does not exist being a folder the
+ * write creates, so the path checked and handed to the writer has no symlink left. A
+ * symlink to a missing file or folder is followed to where it points, since writing
+ * through it creates its target.
  */
 class FileQueryPathValidator
 {
@@ -41,11 +41,11 @@ class FileQueryPathValidator
         $requestedPath = self::requestedPath($resolvedBasePath, $fileQuery->file);
         $resolvedPath = $mustExist
             ? self::realPath($requestedPath)
-            : self::resolveFromNearestExisting($requestedPath);
+            : self::resolveForWriting($requestedPath);
 
         if ($resolvedPath === false) {
             // A missing file that would lie outside the base anyway is reported as outside.
-            $wouldBe = $mustExist ? self::resolveFromNearestExisting($requestedPath) : false;
+            $wouldBe = $mustExist ? self::resolveForWriting($requestedPath) : false;
             throw $wouldBe !== false && self::isPathWithinBase($wouldBe, $resolvedBasePath)
                 ? PathNotFoundException::create($fileQuery->file, $basePath)
                 : PathOutsideBaseException::create($fileQuery->file, $basePath);
@@ -95,49 +95,76 @@ class FileQueryPathValidator
     private const MAX_SYMLINKS = 40;
 
     /**
-     * The path with its longest existing part resolved by the file system (symlinks,
-     * `.` and `..`) and the rest, which does not exist yet, appended and normalized;
-     * false when no part of it exists (another drive), or it runs through a symlink
-     * loop.
+     * The path a file would be written to, part by part in order as the file system
+     * reads it: a part that exists is resolved (`realpath()`, symlinks followed), a `..`
+     * goes up from the path resolved so far, and a part that does not exist yet is a
+     * folder or file the write creates. So `missing/../linked/../out.csv` is the folder
+     * above where `linked` points, whether or not `missing` exists. False when the path
+     * runs through a symlink loop, or more symlinks than {@see MAX_SYMLINKS}.
      *
-     * A symlink to something that does not exist (yet) counts as existing: writing
-     * through it creates the file it points to, so the path continues at its target.
+     * A symlink to something that does not exist (yet) is followed to where it points:
+     * writing through it creates its target.
      */
-    private static function resolveFromNearestExisting(string $path, int $links = 0): string|false
+    private static function resolveForWriting(string $path): string|false
     {
-        $existing = $path;
-        while (!file_exists($existing) && !is_link($existing)) {
-            $parent = dirname($existing);
-            if ($parent === $existing) {
-                return false;
+        [$root, $parts] = self::splitAbsolute($path);
+        $current = $root;
+        $links = 0;
+        while ($parts !== []) {
+            $part = array_shift($parts);
+            if ($part === '' || $part === '.') {
+                continue;
             }
-            $existing = $parent;
+            if ($part === '..') {
+                // Up from the path resolved so far; never above its root.
+                $slash = strrpos($current, DIRECTORY_SEPARATOR);
+                $current = $slash === false || $slash < strlen($root) ? $root : substr($current, 0, $slash);
+                continue;
+            }
+
+            $candidate = rtrim($current, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $part;
+            if (file_exists($candidate)) {
+                $resolved = self::realPath($candidate);
+                if ($resolved === false) {
+                    return false;
+                }
+                $current = $resolved;
+            } elseif (is_link($candidate)) {
+                // A symlink to a missing target, or a loop: continue where it points.
+                $target = ++$links <= self::MAX_SYMLINKS ? @readlink($candidate) : false;
+                if ($target === false || $target === '') {
+                    return false;
+                }
+                $target = (string) preg_replace('#[\\\\/]+#', DIRECTORY_SEPARATOR, $target);
+                if (self::isAbsolutePath($target)) {
+                    [$root, $targetParts] = self::splitAbsolute($target);
+                    $current = $root;
+                } else {
+                    $targetParts = explode(DIRECTORY_SEPARATOR, $target);
+                }
+                $parts = array_merge($targetParts, $parts);
+            } else {
+                $current = $candidate;
+            }
         }
 
-        $rest = substr($path, strlen($existing));
-        $resolved = self::realPath($existing);
-        if ($resolved === false) {
-            // A symlink to a missing target: continue where it points, relative to its folder.
-            $target = $links < self::MAX_SYMLINKS ? @readlink($existing) : false;
-            if ($target === false || $target === '') {
-                return false;
-            }
-            if (!self::isAbsolutePath($target)) {
-                $target = dirname($existing) . DIRECTORY_SEPARATOR . $target;
-            }
-            return self::resolveFromNearestExisting($target . $rest, $links + 1);
-        }
+        return $current;
+    }
 
-        if (trim($rest, '\\/') === '') {
-            return $resolved;
+    /**
+     * The root of an absolute path (`/`, `C:\\`) and its parts.
+     *
+     * @return array{string, list<string>}
+     */
+    private static function splitAbsolute(string $path): array
+    {
+        if (preg_match('#^[A-Za-z]:[\\\\/]#', $path) === 1) {
+            $root = strtoupper($path[0]) . ':' . DIRECTORY_SEPARATOR;
+            $path = substr($path, 3);
+        } else {
+            $root = DIRECTORY_SEPARATOR;
         }
-        $joined = self::normalizePath($resolved . DIRECTORY_SEPARATOR . $rest);
-        // A `..` in the rest can lead back to folders that exist, a symlink among them
-        // (`missing/../linked/out.csv`): resolve the joined path again. It has no `..`
-        // left, so the next pass ends.
-        return preg_match('#(^|[\\\\/])\.\.([\\\\/]|$)#', $rest) === 1
-            ? self::resolveFromNearestExisting($joined, $links + 1)
-            : $joined;
+        return [$root, preg_split('#[\\\\/]+#', $path) ?: []];
     }
 
     private static function isPathWithinBase(string $path, string $basePath): bool
@@ -146,44 +173,5 @@ class FileQueryPathValidator
         $basePrefix = $normalizedBasePath . DIRECTORY_SEPARATOR;
 
         return $path === $normalizedBasePath || str_starts_with($path, $basePrefix);
-    }
-
-    private static function normalizePath(string $path): string
-    {
-        $isAbsolute = false;
-        $prefix = '';
-
-        if (preg_match('#^[A-Za-z]:[\\\\/]#', $path) === 1) {
-            $isAbsolute = true;
-            $prefix = strtoupper($path[0]) . ':' . DIRECTORY_SEPARATOR;
-            $path = substr($path, 3);
-        } elseif (str_starts_with($path, '/') || str_starts_with($path, '\\')) {
-            $isAbsolute = true;
-            $prefix = DIRECTORY_SEPARATOR;
-            $path = ltrim($path, "\\/");
-        }
-
-        $parts = preg_split('#[\\\\/]+#', $path) ?: [];
-        $normalizedParts = [];
-
-        foreach ($parts as $part) {
-            if ($part === '' || $part === '.') {
-                continue;
-            }
-
-            if ($part === '..') {
-                if ($normalizedParts !== [] && end($normalizedParts) !== '..') {
-                    array_pop($normalizedParts);
-                } elseif (!$isAbsolute) {
-                    $normalizedParts[] = '..';
-                }
-
-                continue;
-            }
-
-            $normalizedParts[] = $part;
-        }
-
-        return $prefix . implode(DIRECTORY_SEPARATOR, $normalizedParts);
     }
 }
