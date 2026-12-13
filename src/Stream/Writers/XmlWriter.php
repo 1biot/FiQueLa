@@ -171,8 +171,9 @@ class XmlWriter implements Writer
      * Walks `$value` as {@see writeElement()} writes it, throws when it cannot be
      * written as XML that reads back as it is (two keys of one element under the same
      * name, a value that is not text XML can hold), and returns it with every text and
-     * attribute value replaced by its text: each value is turned into text once, and
-     * the text that was checked is the text written.
+     * attribute value replaced by its text, in new arrays (the input is only read):
+     * each value is turned into text once, and the text that was checked is the text
+     * written.
      *
      * @param array<int|string, mixed> $value
      * @param string $name the XML name of the element `$value` is written in
@@ -188,22 +189,27 @@ class XmlWriter implements Writer
             return $this->prepareItems($value, self::LIST_ITEM_ELEMENT);
         }
 
+        // The prepared row and its attributes are new arrays, never the input: a value of
+        // the input may be a reference to a variable of the caller, and assigning to the
+        // input would change that variable.
+        $prepared = [];
         $children = $value;
         $attributes = $value[self::ATTRIBUTES_KEY] ?? null;
         if (is_array($attributes) && $attributes !== [] && !array_is_list($attributes)) {
             $this->assertDistinctKeys($attributes, 'the attribute %s');
+            $preparedAttributes = [];
             foreach ($attributes as $attribute => $attributeValue) {
-                $attributes[$attribute] = $this->text(
+                $preparedAttributes[$attribute] = $this->text(
                     $attributeValue,
                     $name,
                     $this->sanitizeElementName((string) $attribute)
                 );
             }
-            $value[self::ATTRIBUTES_KEY] = $attributes;
+            $prepared[self::ATTRIBUTES_KEY] = $preparedAttributes;
             unset($children[self::ATTRIBUTES_KEY]);
             if (array_keys($children) === [self::VALUE_KEY] && !is_array($children[self::VALUE_KEY])) {
-                $value[self::VALUE_KEY] = $this->text($children[self::VALUE_KEY], $name);
-                return $value;
+                $prepared[self::VALUE_KEY] = $this->text($children[self::VALUE_KEY], $name);
+                return $prepared;
             }
         }
 
@@ -211,11 +217,11 @@ class XmlWriter implements Writer
         foreach ($children as $key => $child) {
             $childName = $this->sanitizeElementName((string) $key);
             // A list repeats one element per item.
-            $value[$key] = is_array($child) && array_is_list($child)
+            $prepared[$key] = is_array($child) && array_is_list($child)
                 ? $this->prepareItems($child, $childName)
                 : $this->prepareElement($child, $childName);
         }
-        return $value;
+        return $prepared;
     }
 
     /**
