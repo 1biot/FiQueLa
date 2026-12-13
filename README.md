@@ -307,6 +307,10 @@ start with a letter or `_`, and writes other characters that may not be in a nam
 the same element name (`0` next to `field_0`, `a b` next to `a_b`) would read back as one field, so such a row
 throws `InvalidArgumentException` before any of it is written: give one of them a different alias.
 
+Text written to JSON, NDJSON and XML must be valid UTF-8: read a source in another encoding with its encoding
+(`csv(data.csv, "windows-1250")`). XML also cannot hold control characters other than tab, line feed and carriage
+return. A row with such text throws `UnexpectedValueException` and the export leaves no file.
+
 ### Functions
 
 **String:** `CONCAT`, `CONCAT_WS`, `UPPER`, `LOWER`, `SUBSTRING`, `REPLACE`, `LPAD`, `RPAD`, `EXPLODE`, `IMPLODE`, `LOCATE`, `REVERSE`, `MATCH AGAINST`

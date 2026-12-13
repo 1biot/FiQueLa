@@ -136,6 +136,13 @@
   with the JSON error for a row that is not valid JSON (NDJSON names the row), and
   `UnableOpenFileException` for a target that cannot be opened or data not written whole,
   so the export fails and leaves no file.
+- **The XML writer wrote files that are not XML.** Text and attribute values went to the
+  file as they were, so a value that was not valid UTF-8 (a windows-1250 CSV read without
+  its encoding), or held a control character other than tab, line feed and carriage return,
+  U+FFFE or U+FFFF, gave a file no XML parser reads; an object that could not be written as
+  JSON was written as empty text. Such a row throws `UnexpectedValueException` now, naming
+  the element or attribute (and the character), before any of it is written, and the
+  export leaves no file.
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.
