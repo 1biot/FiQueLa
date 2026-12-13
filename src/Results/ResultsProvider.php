@@ -2,7 +2,9 @@
 
 namespace FQL\Results;
 
+use FQL\Exception\FileAlreadyExistsException;
 use FQL\Exception\InvalidArgumentException;
+use FQL\Exception\UnableOpenFileException;
 use FQL\Functions;
 use FQL\Interface\Results;
 use FQL\Query\FileQuery;
@@ -188,6 +190,13 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
     }
 
     /**
+     * Writes every row to the target of the file query. The rows go to a temporary file
+     * in the target's folder, and the target appears only once all of them are written
+     * and the writer is closed. When reading or writing a row fails, the exception is
+     * passed on and what this call created is removed: the temporary file and the
+     * folders it made for the target, when they are empty.
+     *
+     * @throws FileAlreadyExistsException when the target exists, or appears while writing
      * @throws \FQL\Exception\FileQueryException
      * @throws \FQL\Exception\InvalidFormatException
      */
@@ -199,28 +208,89 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
 
         $this->lastIntoWriteCount = 0;
 
-        if ($fileQuery->file === null) {
+        $target = $fileQuery->file;
+        if ($target === null) {
             throw new InvalidArgumentException('Missing target file in INTO file query.');
         }
+        if (file_exists($target) || is_link($target)) {
+            throw FileAlreadyExistsException::forPath($target);
+        }
 
-        $dir = dirname($fileQuery->file);
-        if (!is_dir($dir)) {
+        $createdFolders = self::createFolders(dirname($target));
+        $temporary = dirname($target) . DIRECTORY_SEPARATOR . '.fiquela-' . bin2hex(random_bytes(8)) . '.tmp';
+        try {
+            $writer = WriterFactory::create($fileQuery->withFile($temporary));
+            $closed = false;
+            try {
+                foreach ($this->getIterator() as $row) {
+                    // Every column, integer keys too (a CSV read with useHeader: "0"):
+                    // each writer names such a column by its key as text.
+                    $writer->write($row);
+                    $this->lastIntoWriteCount++;
+                }
+                $closed = true;
+                $writer->close();
+            } catch (\Throwable $e) {
+                if (!$closed) {
+                    // Release the file; what was written is dropped below.
+                    try {
+                        $writer->close();
+                    } catch (\Throwable) {
+                    }
+                }
+                throw $e;
+            }
+            self::publish($temporary, $target);
+        } catch (\Throwable $e) {
+            @unlink($temporary);
+            foreach ($createdFolders as $folder) {
+                @rmdir($folder);
+            }
+            throw $e;
+        }
+
+        return $writer->getFileQuery()->withFile($target);
+    }
+
+    /**
+     * Creates the folder and the folders above it that do not exist yet.
+     *
+     * @return list<string> the folders created, the deepest first
+     */
+    private static function createFolders(string $dir): array
+    {
+        $missing = [];
+        for ($folder = $dir; !is_dir($folder) && dirname($folder) !== $folder; $folder = dirname($folder)) {
+            $missing[] = $folder;
+        }
+        if ($missing !== []) {
             mkdir($dir, 0775, true);
         }
+        return $missing;
+    }
 
-        $writer = WriterFactory::create($fileQuery);
-        try {
-            foreach ($this->getIterator() as $row) {
-                // Every column, integer keys too (a CSV read with useHeader: "0"):
-                // each writer names such a column by its key as text.
-                $writer->write($row);
-                $this->lastIntoWriteCount++;
-            }
-        } finally {
-            $writer->close();
+    /**
+     * Moves the written file to the target, without replacing a file that appeared there
+     * meanwhile: `link()` refuses a target that exists. Where a hard link cannot be made
+     * (some network file systems, `link()` disabled), the file is renamed once the
+     * target is checked to be still free.
+     *
+     * @throws FileAlreadyExistsException
+     * @throws UnableOpenFileException
+     */
+    private static function publish(string $temporary, string $target): void
+    {
+        if (function_exists('link') && @link($temporary, $target)) {
+            @unlink($temporary);
+            return;
         }
-
-        return $writer->getFileQuery();
+        clearstatcache(true, $target);
+        if (file_exists($target) || is_link($target)) {
+            throw FileAlreadyExistsException::forPath($target);
+        }
+        if (!@rename($temporary, $target)) {
+            throw new UnableOpenFileException(sprintf('Unable to move the written file to "%s".', $target));
+        }
     }
 
     protected function getLastIntoWriteCount(): int
