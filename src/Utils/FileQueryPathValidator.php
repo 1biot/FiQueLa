@@ -91,6 +91,39 @@ class FileQueryPathValidator
         return $resolved === false || !file_exists($resolved) || is_link($resolved) ? false : $resolved;
     }
 
+    /**
+     * The path a file at `$path` would be written to, resolved as {@see resolveForWriting()}
+     * resolves it, with no `.`, `..` or symlink left in it; a relative path is relative to
+     * the current folder. False when the path runs through a symlink loop. `into()` writes,
+     * creates folders and creates the target at this path, so that every file function
+     * reads it the same.
+     */
+    public static function resolveWritePath(string $path): string|false
+    {
+        $path = (string) preg_replace('#[\\\\/]+#', DIRECTORY_SEPARATOR, $path);
+        if (!self::isAbsolutePath($path)) {
+            $cwd = getcwd();
+            if ($cwd === false) {
+                return false;
+            }
+            $path = rtrim($cwd, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $path;
+        }
+        return self::resolveForWriting($path);
+    }
+
+    /**
+     * The path of a file on the local file system: the file itself, or a `file://` URL
+     * without its scheme; `null` for any other stream (`php://output`, `s3://…`).
+     */
+    public static function localPath(string $file): ?string
+    {
+        // PHP's rule: a scheme of two or more characters (`C://data` is a Windows path).
+        if (preg_match('~^([a-z0-9+.\-]{2,})://~i', $file, $match) !== 1) {
+            return $file;
+        }
+        return strtolower($match[1]) === 'file' ? substr($file, strlen($match[0])) : null;
+    }
+
     /** As many symlinks as Linux follows in one path; more, or a loop, is refused. */
     private const MAX_SYMLINKS = 40;
 

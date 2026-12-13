@@ -7,8 +7,10 @@ use FQL\Exception\InvalidArgumentException;
 use FQL\Exception\UnableOpenFileException;
 use FQL\Functions;
 use FQL\Interface\Results;
+use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
 use FQL\Stream\Writers\WriterFactory;
+use FQL\Utils\FileQueryPathValidator;
 use FQL\Traits\Helpers\EnhancedNestedArrayAccessor;
 
 /**
@@ -195,10 +197,18 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
      * and the writer is closed. When reading or writing a row fails, the exception is
      * passed on and what this call created is removed: the temporary file and the
      * folders it made for the target, when they are empty. The target is created with
-     * `link()`, see {@see publish()}.
+     * `link()`, see {@see publish()}. A `file://` URL is a path like any other. The path is
+     * resolved as the file system resolves it, each `..` after the part before it
+     * ({@see FileQueryPathValidator::resolveWritePath()}), and the file is written there.
+     *
+     * A target that is a stream (`php://output`, a stream wrapper such as `s3://`) cannot
+     * be written aside and created at the end: it is written directly, row by row; it is
+     * refused as existing only when the stream can tell, and a failed export leaves in it
+     * what was written.
      *
      * @throws FileAlreadyExistsException when the target exists, or appears while writing
-     * @throws UnableOpenFileException when the target cannot be created with `link()`
+     * @throws UnableOpenFileException when the target names a folder, its folder cannot be
+     *     created, or the target cannot be created with `link()`
      * @throws \FQL\Exception\FileQueryException
      * @throws \FQL\Exception\InvalidFormatException
      */
@@ -214,39 +224,43 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
         if ($target === null) {
             throw new InvalidArgumentException('Missing target file in INTO file query.');
         }
-        if (file_exists($target) || is_link($target)) {
+        $path = FileQueryPathValidator::localPath($target);
+        if ($path === null) {
+            $writer = WriterFactory::create($fileQuery);
+            $this->writeRows($writer);
+            return $writer->getFileQuery();
+        }
+        if (preg_match('~(?:^|[\\\\/])\.{0,2}$~', $path) === 1) {
+            throw new UnableOpenFileException(sprintf('Cannot write "%s": it names a folder, not a file.', $target));
+        }
+        $folder = FileQueryPathValidator::resolveWritePath(dirname($path));
+        if ($folder === false) {
+            throw new UnableOpenFileException(sprintf('Cannot write "%s": its path runs through a symlink loop.', $target));
+        }
+        $folder = rtrim($folder, DIRECTORY_SEPARATOR);
+        $file = $folder . DIRECTORY_SEPARATOR . basename($path);
+        if (file_exists($file) || is_link($file)) {
             throw FileAlreadyExistsException::forPath($target);
         }
 
-        $createdFolders = self::createFolders(dirname($target));
-        $temporary = dirname($target) . DIRECTORY_SEPARATOR . '.fiquela-' . bin2hex(random_bytes(8)) . '.tmp';
+        $createdFolders = self::createFolders($folder);
+        $temporary = $folder . DIRECTORY_SEPARATOR . '.fiquela-' . bin2hex(random_bytes(8)) . '.tmp';
         try {
             $writer = WriterFactory::create($fileQuery->withFile($temporary));
-            $closed = false;
-            try {
-                foreach ($this->getIterator() as $row) {
-                    // Every column, integer keys too (a CSV read with useHeader: "0"):
-                    // each writer names such a column by its key as text.
-                    $writer->write($row);
-                    $this->lastIntoWriteCount++;
-                }
-                $closed = true;
-                $writer->close();
-            } catch (\Throwable $e) {
-                if (!$closed) {
-                    // Release the file; what was written is dropped below.
-                    try {
-                        $writer->close();
-                    } catch (\Throwable) {
-                    }
-                }
-                throw $e;
-            }
-            self::publish($temporary, $target);
+            $this->writeRows($writer);
+            self::publish($temporary, $file, $target);
         } catch (\Throwable $e) {
             @unlink($temporary);
-            foreach ($createdFolders as $folder) {
-                @rmdir($folder);
+            foreach ($createdFolders as $created) {
+                @rmdir($created);
+            }
+            if ($e instanceof UnableOpenFileException && str_contains($e->getMessage(), $temporary)) {
+                // The temporary file is this call's own: the error is about the target.
+                throw new UnableOpenFileException(
+                    str_replace($temporary, $target, $e->getMessage()),
+                    (int) $e->getCode(),
+                    $e
+                );
             }
             throw $e;
         }
@@ -255,9 +269,41 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
     }
 
     /**
-     * Creates the folder and the folders above it that do not exist yet.
+     * Writes every row and closes the writer. When reading or writing a row fails, the
+     * writer is closed too (its own error, if any, is dropped) and the first error is
+     * passed on.
+     */
+    private function writeRows(Writer $writer): void
+    {
+        $closed = false;
+        try {
+            foreach ($this->getIterator() as $row) {
+                // Every column, integer keys too (a CSV read with useHeader: "0"):
+                // each writer names such a column by its key as text.
+                $writer->write($row);
+                $this->lastIntoWriteCount++;
+            }
+            $closed = true;
+            $writer->close();
+        } catch (\Throwable $e) {
+            if (!$closed) {
+                try {
+                    $writer->close();
+                } catch (\Throwable) {
+                }
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Creates the folder and the folders above it that do not exist yet, one by one, and
+     * lists the ones this call created: a folder another process creates meanwhile is not
+     * listed, so it is never removed.
      *
+     * @param string $dir a path without `.`, `..` or symlinks
      * @return list<string> the folders created, the deepest first
+     * @throws UnableOpenFileException when a folder cannot be created
      */
     private static function createFolders(string $dir): array
     {
@@ -265,10 +311,18 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
         for ($folder = $dir; !is_dir($folder) && dirname($folder) !== $folder; $folder = dirname($folder)) {
             $missing[] = $folder;
         }
-        if ($missing !== []) {
-            mkdir($dir, 0775, true);
+        $created = [];
+        foreach (array_reverse($missing) as $folder) {
+            if (@mkdir($folder, 0775)) {
+                array_unshift($created, $folder);
+            } elseif (!is_dir($folder)) {
+                foreach ($created as $made) {
+                    @rmdir($made);
+                }
+                throw new UnableOpenFileException(sprintf('Cannot create the folder "%s".', $folder));
+            }
         }
-        return $missing;
+        return $created;
     }
 
     /**
@@ -278,10 +332,12 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
      * replace a file created between the two): without `link()`, disabled or refused by
      * a file system without hard links, the export fails.
      *
+     * @param string $file the path of the target, resolved
+     * @param string $target the target as given, for the messages
      * @throws FileAlreadyExistsException when the target appeared while writing
      * @throws UnableOpenFileException when the target cannot be created this way
      */
-    private static function publish(string $temporary, string $target): void
+    private static function publish(string $temporary, string $file, string $target): void
     {
         if (!function_exists('link')) {
             throw new UnableOpenFileException(sprintf(
@@ -291,13 +347,13 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
             ));
         }
         error_clear_last();
-        if (@link($temporary, $target)) {
+        if (@link($temporary, $file)) {
             @unlink($temporary);
             return;
         }
         $reason = error_get_last()['message'] ?? 'unknown error';
-        clearstatcache(true, $target);
-        if (file_exists($target) || is_link($target)) {
+        clearstatcache(true, $file);
+        if (file_exists($file) || is_link($file)) {
             throw FileAlreadyExistsException::forPath($target);
         }
         throw new UnableOpenFileException(sprintf(
