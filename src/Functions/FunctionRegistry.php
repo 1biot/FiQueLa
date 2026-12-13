@@ -279,6 +279,8 @@ final class FunctionRegistry
      */
     private static function registerInternal(string $class, bool $override): string
     {
+        // `\App\Fn` and `App\Fn` are one class; the registry and its cache keep the latter.
+        $class = ltrim($class, '\\');
         if (!class_exists($class)) {
             throw new FunctionRegistrationException(
                 sprintf('Function class "%s" does not exist', $class)
@@ -390,6 +392,7 @@ final class FunctionRegistry
                 );
             }
             /** @var class-string $class */
+            $class = ltrim($class, '\\');
             $registered[self::registerInternal($class, override: false)] = $class;
         }
         foreach ($decoded['aggregate'] ?? [] as $class) {
@@ -399,6 +402,7 @@ final class FunctionRegistry
                 );
             }
             /** @var class-string $class */
+            $class = ltrim($class, '\\');
             $registered[self::registerInternal($class, override: false)] = $class;
         }
         return $registered;

@@ -74,6 +74,24 @@ final class FunctionRegistryCacheTest extends TestCase
         $this->assertSame(Count::class, FunctionRegistry::getAggregate('COUNT'));
     }
 
+    public function testClassWrittenWithALeadingBackslashIsCachedAndTheCacheIsUsed(): void
+    {
+        $neon = $this->tmpDir . '/leading-backslash.neon';
+        file_put_contents($neon, "scalar:\n    - \\" . CacheTestFunction::class . "\n");
+        FunctionRegistry::loadConfig($neon);
+        $this->assertSame(CacheTestFunction::class, FunctionRegistry::getScalar('CACHE_TEST'));
+        $this->assertSame(CacheTestFunction::class, $this->readPayload()['functions']['CACHE_TEST']);
+
+        // The next process reads the cache instead of writing it again.
+        clearstatcache();
+        $inode = fileinode($this->cacheFile());
+        $this->newProcess();
+        FunctionRegistry::loadConfig($neon);
+        $this->assertSame(CacheTestFunction::class, FunctionRegistry::getScalar('CACHE_TEST'));
+        clearstatcache();
+        $this->assertSame($inode, fileinode($this->cacheFile()));
+    }
+
     public function testCacheFileOfThePhpFormatIsNotRun(): void
     {
         // The name of 3.10.0 and older, and the new name with PHP code in it.
