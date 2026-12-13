@@ -56,6 +56,9 @@ class FunctionRegistryEdgeTest extends TestCase
 
     public function testCacheFileIsCreated(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         FunctionRegistry::getScalar('LOWER');
         $cacheFile = $this->tmpDir . '/fiquela-functions.cache.json';
         $this->assertFileExists($cacheFile);

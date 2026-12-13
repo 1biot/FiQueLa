@@ -22,26 +22,28 @@ use Nette\Neon\Neon;
  * {@see FunctionRegistrationException}. Use {@see override()} to explicitly
  * replace an existing entry.
  *
- * Cache resolution (by priority), the first writable folder wins:
+ * Cache resolution (by priority), the first writable folder wins. There is no
+ * cache at all without `ext-posix` and on Windows, where the owner of a cache
+ * file cannot be checked: the registry is built from the neon sources then.
  *  1. `setCacheDir($dir)` — explicit user location
  *  2. library root (`__DIR__`)
  *  3. `fiquela-<euid>` in `sys_get_temp_dir()`, a folder of the current
  *     user with permissions `0700`. It is created when missing; an existing
  *     one is used only when it is a directory (not a symlink) owned by the
- *     current user that neither group nor others may write. Needs
- *     `ext-posix` (`posix_geteuid()`) and is skipped on Windows, where the
- *     owner of a file cannot be checked.
+ *     current user that neither group nor others may write.
  *  4. no cache — parse neon every bootstrap
  *
  * The cache is data, never code: `fiquela-functions.cache.json` holds the
  * version, the source list and the two maps, and is read with `json_decode()`.
- * It is used only when its version and sources match and both maps are maps of
- * upper-cased names to class names; anything else, a file of the PHP format
- * of 3.10.0 and older (`fiquela-functions.compiled.php`, never read) included,
- * means the registry is built from the neon sources. A cache file is read only
- * when it is a regular file (not a symlink) owned by the current user that
- * neither group nor others may write. Without `ext-posix` the owner is not
- * checked, and on Windows only the file type is. The cache is written to a
+ * It is read only when it is a regular file (not a symlink) owned by the
+ * current user that neither group nor others may write, and used only when its
+ * version and sources match, both maps are maps of upper-cased names to class
+ * names, and every class is a function of its kind with the name it is
+ * registered under, as {@see register()} requires (checked after the file is
+ * trusted, since it loads the classes). Anything else, a file of the PHP
+ * format of 3.10.0 and older (`fiquela-functions.compiled.php`, never read)
+ * included, means the registry is built from the neon sources. The cache is
+ * written to a
  * temporary file in the same folder and renamed over the old one, so no
  * process reads a half-written file and a symlink in its place is replaced,
  * not written through.
@@ -391,6 +393,11 @@ final class FunctionRegistry
 
     private static function cacheFilePath(): ?string
     {
+        // Without the owner of the file the cache cannot be trusted: no cache.
+        if (self::effectiveUid() === null) {
+            return null;
+        }
+
         $candidates = [];
         if (self::$cacheDir !== null) {
             $candidates[] = rtrim(self::$cacheDir, '/\\');
@@ -456,27 +463,23 @@ final class FunctionRegistry
     /**
      * The `lstat()` of a cache file that may be read, or `null`: a regular
      * file, not a symlink, owned by the current user, that neither group nor
-     * others may write. Without `ext-posix` the owner cannot be checked; on
-     * Windows the permission bits do not say who may write either, so only the
-     * type is.
+     * others may write. Never without the effective user id (no `ext-posix`,
+     * Windows).
      *
      * @return array<int|string, int>|null
      */
     private static function trustedCacheStat(string $cacheFile): ?array
     {
+        $uid = self::effectiveUid();
+        if ($uid === null) {
+            return null;
+        }
         clearstatcache(true, $cacheFile);
         $stat = @lstat($cacheFile);
         if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
             return null;
         }
-        if (PHP_OS_FAMILY === 'Windows') {
-            return $stat;
-        }
-        if (($stat['mode'] & 0022) !== 0) {
-            return null;
-        }
-        $uid = self::effectiveUid();
-        return $uid === null || $stat['uid'] === $uid ? $stat : null;
+        return ($stat['mode'] & 0022) === 0 && $stat['uid'] === $uid ? $stat : null;
     }
 
     /**
@@ -497,11 +500,7 @@ final class FunctionRegistry
         }
         try {
             $opened = fstat($handle);
-            if (
-                $opened === false
-                || (PHP_OS_FAMILY !== 'Windows'
-                    && ($opened['dev'] !== $checked['dev'] || $opened['ino'] !== $checked['ino']))
-            ) {
+            if ($opened === false || $opened['dev'] !== $checked['dev'] || $opened['ino'] !== $checked['ino']) {
                 return null;
             }
             $content = stream_get_contents($handle, self::CACHE_MAX_BYTES + 1);
@@ -537,9 +536,9 @@ final class FunctionRegistry
 
     /**
      * The maps of a cache file, or `null` when it is not trusted, not JSON, of
-     * another version or source list, or its maps are not maps of upper-cased
-     * names to class names. The classes are not loaded here; they are when a
-     * function is called, as after a bootstrap from the neon sources.
+     * another version or source list, its maps are not maps of upper-cased
+     * names to class names, or a class is not the function it is registered
+     * as. The classes are loaded only for a trusted file of a valid shape.
      *
      * @return array{scalar: array<string, class-string<ScalarFunction>>,
      *               aggregate: array<string, class-string<AggregateFunction>>}|null
@@ -569,9 +568,43 @@ final class FunctionRegistry
         if ($scalar === null || $aggregate === null || array_intersect_key($scalar, $aggregate) !== []) {
             return null;
         }
+        if (
+            !self::keepsContract($scalar, ScalarFunction::class, AggregateFunction::class)
+            || !self::keepsContract($aggregate, AggregateFunction::class, ScalarFunction::class)
+        ) {
+            return null;
+        }
         /** @var array<string, class-string<ScalarFunction>> $scalar */
         /** @var array<string, class-string<AggregateFunction>> $aggregate */
         return ['scalar' => $scalar, 'aggregate' => $aggregate];
+    }
+
+    /**
+     * Whether every class of a cached map is what {@see register()} accepts
+     * under that name: an existing class of the given kind and not of the
+     * other, whose `name()` is the name it is registered under.
+     *
+     * @param array<string, string> $map
+     * @param class-string $kind
+     * @param class-string $other
+     */
+    private static function keepsContract(array $map, string $kind, string $other): bool
+    {
+        foreach ($map as $name => $class) {
+            try {
+                $interfaces = class_exists($class) ? class_implements($class) : false;
+                if ($interfaces === false || !isset($interfaces[$kind]) || isset($interfaces[$other])) {
+                    return false;
+                }
+                /** @var class-string<ScalarFunction|AggregateFunction> $class */
+                if (strtoupper($class::name()) !== $name) {
+                    return false;
+                }
+            } catch (\Throwable) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

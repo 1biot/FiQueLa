@@ -67,11 +67,12 @@ Requires PHP 8.2+ with `ext-fileinfo`, `ext-json`,  `ext-mbstring`, `ext-xmlread
 
 The list of functions is cached in a JSON file, `fiquela-functions.cache.json`: in the folder set by
 `FunctionRegistry::setCacheDir()`, else in the library folder if it is writable, else in a private folder of
-the current user in the system temp directory (`fiquela-<uid>`, permissions `0700`; needs `ext-posix`, not on
-Windows). The file is data, never run as code. It is ignored, and the list is read from the neon files again, when
+the current user in the system temp directory (`fiquela-<uid>`, permissions `0700`). The cache needs `ext-posix` to
+check who owns the file and is not used on Windows; without it the list is read from the neon files in every
+process. The file is data, never run as code. It is ignored, and the list is read from the neon files again, when
 it is a symlink, belongs to another user, may be written by others or holds anything but the list as the library
-writes it. The PHP cache file of 3.10.0 and older (`fiquela-functions.compiled.php`) is no longer read and can be
-deleted.
+writes it, a class that is not the function it is listed as included. The PHP cache file of 3.10.0 and older
+(`fiquela-functions.compiled.php`) is no longer read and can be deleted.
 
 Reading Parquet files is optional and needs PHP 8.3+ with `ext-bcmath` and `ext-zlib`. The native
 [`flow-php/arrow-ext`](https://flow-php.com/documentation/components/extensions/arrow-ext/) extension, when loaded,

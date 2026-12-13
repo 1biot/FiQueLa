@@ -25,7 +25,7 @@
     "flow-php/parquet": "^0.48"
   },
   "suggest": {
-    "ext-posix": "Function registry cache in a private folder of the system temp directory when no other cache folder is writable",
+    "ext-posix": "Function registry cache: the owner of the cache file is checked with posix_geteuid(); without it the functions are read from the neon files in every process",
     "flow-php/parquet": "Read Parquet files with parquet(...) (PHP 8.3+, ext-bcmath, ext-zlib)",
     "ext-arrow": "Native, faster Parquet reading for flow-php/parquet (flow-php/arrow-ext)"
   },

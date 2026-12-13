@@ -39,9 +39,13 @@
   It goes to `fiquela-<euid>` there now, created with permissions `0700`; an existing one is
   used only when it is a directory (not a symlink) of the current user that neither group
   nor others may write, otherwise the registry is built from the neon files every time.
-  The folder needs `ext-posix` (`posix_geteuid()`, now in `suggest`) and is skipped on
-  Windows. A cache folder must be writable itself now: a writable cache file in a read-only
-  folder is no longer used.
+  A cache folder must be writable itself now: a writable cache file in a read-only folder
+  is no longer used.
+- **The function registry cache needs `ext-posix` and is not used on Windows.** Without the
+  owner of the cache file it cannot be trusted, so the registry is built from the neon files
+  in every process there. `ext-posix`
+  (`posix_geteuid()`) is now in `suggest`. Reading the cache loads every function class
+  it lists, to check it.
 - **`Interface\Writer::write()` takes `array<int|string, mixed>`** (it was documented as
   `array<string, mixed>`): every writer names a column with an integer key by the key as
   text.
@@ -57,8 +61,11 @@
   registry writes; anything else means a build from the neon files. The PHP file of 3.10.0
   and older is never read and can be deleted. A cache file is read only when it is a regular
   file (not a symlink) owned by the current user that neither group nor others may write,
-  and the file read is the file checked. Without `ext-posix` the owner is not checked, and
-  on Windows only the file type is. The cache is written to a temporary file in the same
+  and the file read is the file checked; without `ext-posix` and on Windows, where the owner
+  cannot be checked, there is no cache. Once the file is trusted, every class it lists must
+  be what `register()` accepts under that name (a function of its kind, not of the other,
+  whose `name()` is the name), otherwise the registry is built from the neon files too. The
+  cache is written to a temporary file in the same
   folder and renamed over the old one, so no process reads a half-written file and a
   symlink in its place is replaced instead of written through (it overwrote the file it
   pointed to).
@@ -89,8 +96,10 @@
   `current/data.json`. The file system resolves the path now, each `..` after the symlink
   before it, for relative and absolute paths, and the result must lie inside the resolved
   base. A file that does not exist yet (an INTO target) is the resolved path of its nearest
-  existing folder and the rest as written. Paths without a symlink before `..`, and
-  queries without a base path, are unchanged.
+  existing folder and the rest; when a `..` in the rest leads back to existing folders
+  (`missing/../linked/out.csv`), those are resolved too, so a symlink there is followed
+  before the check and the writer gets a path without symlinks. Paths without a symlink
+  before `..`, and queries without a base path, are unchanged.
 - **INTO wrote through a symlink to a missing file outside the base path.** A target that
   did not exist was checked as its nearest existing folder, so with base path `/b` and
   `/b/out.csv` a symlink to `/elsewhere/new.csv`, `INTO csv(out.csv)` passed the check and

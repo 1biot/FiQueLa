@@ -48,6 +48,9 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     public function testRegisterInBootstrapWorksInEveryProcess(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         for ($process = 1; $process <= 3; $process++) {
             $this->newProcess();
             FunctionRegistry::register(BootstrapTestSlug::class);
@@ -86,6 +89,9 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     public function testLoadConfigFunctionsAreCached(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         $neon = $this->tmpDir . '/custom.neon';
         file_put_contents($neon, "scalar:\n    - " . BootstrapTestSlug::class . "\n");
         FunctionRegistry::loadConfig($neon);
@@ -99,6 +105,9 @@ final class FunctionRegistryBootstrapTest extends TestCase
 
     public function testCacheWithRuntimeRegistrationFromOlderVersionIsRebuilt(): void
     {
+        if (PHP_OS_FAMILY === 'Windows' || !function_exists('posix_geteuid')) {
+            $this->markTestSkipped('The function cache needs ext-posix and is not used on Windows');
+        }
         // A cache as 3.4.0 wrote it: no version key and a user function in the map.
         FunctionRegistry::getScalar('LOWER');
         $payload = json_decode((string) file_get_contents($this->cacheFile()), true);
