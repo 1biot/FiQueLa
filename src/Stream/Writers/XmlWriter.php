@@ -38,10 +38,11 @@ use FQL\Query\FileQuery;
  * text once, for the check, and that text is what is written (a `Stringable` is
  * called once).
  *
- * The XML is written to the file with `fwrite()` as the rows come, in parts of about
- * 64 KB and the rest on {@see close()}. A part not written whole, as on a full disk,
- * throws {@see UnableOpenFileException}, and so does every later write and the
- * close (the file is incomplete); {@see close()} closes the file either way.
+ * The XML is written to the file with `fwrite()` as the rows come, as bytes (UTF-16
+ * too), in parts of about 64 KB and the rest on {@see close()}. A part not written
+ * whole, as on a full disk, throws {@see UnableOpenFileException}, and so does every
+ * later write and the close (the file is incomplete); {@see close()} closes the file
+ * either way.
  */
 class XmlWriter implements Writer
 {
@@ -68,6 +69,9 @@ class XmlWriter implements Writer
     /** @var resource|null the file, until {@see close()} */
     private $handle;
 
+    /** The {@see XmlOutputStream} buffer `\XMLWriter` writes to. */
+    private string $output = '';
+
     /** XML built and not written to the file yet. */
     private string $pending = '';
 
@@ -93,10 +97,17 @@ class XmlWriter implements Writer
         }
         $this->handle = $handle;
 
-        // The XML is built in memory and written to the file by this class, which can
-        // tell when a write fails (\XMLWriter::openUri() does not).
+        // \XMLWriter writes the XML, as bytes, to a stream that only collects it, and
+        // this class writes it to the file: it can tell when a write fails, which
+        // \XMLWriter writing to the file cannot. Not \XMLWriter::outputMemory(): before
+        // PHP 8.5 it cuts the XML at the first zero byte (UTF-16).
+        [$this->output, $uri] = XmlOutputStream::open();
         $this->writer = new \XMLWriter();
-        $this->writer->openMemory();
+        if (!$this->writer->openUri($uri)) {
+            XmlOutputStream::release($this->output);
+            fclose($handle);
+            throw new UnableOpenFileException(sprintf('Unable to start the XML for "%s".', $file));
+        }
         $this->writer->setIndent(true);
 
         $encoding = (string) $this->fileQuery->getParam('encoding', 'utf-8');
@@ -123,7 +134,7 @@ class XmlWriter implements Writer
         $this->rows++;
         // The whole row is checked first; what is written is the text that was checked.
         $this->writeElement($this->rowElement, $this->prepare($row, $this->rowElement, true), true);
-        $this->pending .= $this->writer->outputMemory();
+        $this->pending .= $this->output();
         if (strlen($this->pending) >= self::WRITE_SIZE) {
             $this->writePending(sprintf('at row %d', $this->rows));
         }
@@ -144,12 +155,18 @@ class XmlWriter implements Writer
         try {
             $this->writer->endElement();
             $this->writer->endDocument();
-            $this->pending .= $this->writer->outputMemory();
+            $this->pending .= $this->output();
             $this->writePending('at the end of the document');
         } finally {
             fclose($handle);
             $this->handle = null;
+            XmlOutputStream::release($this->output);
         }
+    }
+
+    public function __destruct()
+    {
+        XmlOutputStream::release($this->output);
     }
 
     public function getFileQuery(): FileQuery
@@ -157,6 +174,15 @@ class XmlWriter implements Writer
         return $this->fileQuery->query === null
             ? $this->fileQuery->withQuery($this->rootElement . '.' . $this->rowElement)
             : $this->fileQuery;
+    }
+
+    /**
+     * The XML `\XMLWriter` built since the last call, as bytes.
+     */
+    private function output(): string
+    {
+        $this->writer->flush();
+        return XmlOutputStream::take($this->output);
     }
 
     /**
