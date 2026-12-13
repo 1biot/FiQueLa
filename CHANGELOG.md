@@ -47,7 +47,8 @@
   from a temporary file in the same folder (see Fixed). Where `link()` is disabled
   (`disable_functions`) or the file system has no hard links (FAT, exFAT, some network and
   FUSE file systems), `INTO` throws `UnableOpenFileException` naming `link()` and writes
-  nothing. A `file://` URL is a path like any other; a target that is a stream
+  nothing. A `file://` URL is the path PHP opens for it (`file://localhost/data/out.csv` is
+  `/data/out.csv`; one with another host is not written); a target that is a stream
   (`into('csv("php://output")')`, a stream wrapper such as `s3://`) is written directly, as
   before: it is refused as existing only when the stream can tell, and a failed export
   leaves in it what was written.
@@ -136,7 +137,9 @@
   system resolves it, each `..` after the part before it, and the temporary file, the
   folders and the target are made there (`missing/../existing/out.csv` is
   `existing/out.csv`); the folders are created one by one, and only those this export
-  created are removed. A target that names a folder (`out.csv/`, `exports/..`) throws
+  created are removed. The file query `into()` returns names the file written: the target
+  as given, or the path of the file written when the target has a `..` or is a `file://`
+  URL. A target that names a folder (`out.csv/`, `exports/..`) throws
   `UnableOpenFileException` before anything is written, and an error names the target, not
   the temporary file.
 - **The JSON, NDJSON, CSV, XLSX and ODS writers left out what they could not write.** The

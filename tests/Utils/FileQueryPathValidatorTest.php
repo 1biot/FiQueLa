@@ -25,6 +25,52 @@ class FileQueryPathValidatorTest extends TestCase
         $this->removeDirectory($this->basePath);
     }
 
+    /**
+     * @return iterable<string, array{string, string|null}>
+     */
+    public static function localPaths(): iterable
+    {
+        yield 'a path' => ['out/data.csv', 'out/data.csv'];
+        yield 'a one-letter scheme is a path' => ['C://out/data.csv', 'C://out/data.csv'];
+        yield 'file:///' => ['file:///out/data.csv', '/out/data.csv'];
+        yield 'FILE:///' => ['FILE:///out/data.csv', '/out/data.csv'];
+        yield 'file:////' => ['file:////out//data.csv', '/out//data.csv'];
+        yield 'file://localhost/' => ['file://localhost/out/data.csv', '/out/data.csv'];
+        yield 'file://LocalHost/' => ['file://LocalHost/out/data.csv', '/out/data.csv'];
+        yield 'file://localhost//' => ['file://localhost//out/data.csv', '/out/data.csv'];
+        yield 'another host' => ['file://server/out/data.csv', null];
+        yield 'localhost followed by more' => ['file://localhostx/out/data.csv', null];
+        yield 'php://output' => ['php://output', null];
+        yield 'a stream wrapper' => ['s3://bucket/data.csv', null];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('localPaths')]
+    public function testLocalPath(string $file, ?string $expected): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('Paths of a Unix file system');
+        }
+        $this->assertSame($expected, FileQueryPathValidator::localPath($file));
+    }
+
+    public function testLocalPathIsTheFilePhpOpensForAFileUrl(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('Paths of a Unix file system');
+        }
+        $file = (string) realpath($this->basePath . '/input/data.json');
+        foreach (['file://', 'file:///', 'file://localhost', 'file://LOCALHOST/', 'file://server'] as $prefix) {
+            $url = $prefix . $file;
+            $opened = @file_get_contents($url);
+            $path = FileQueryPathValidator::localPath($url);
+            if ($opened === false) {
+                $this->assertNull($path, $url);
+                continue;
+            }
+            $this->assertSame($file, $path, $url);
+        }
+    }
+
     public function testValidateExistingFileResolvesCanonicalPath(): void
     {
         $fileQuery = new FileQuery('json(input/data.json)');

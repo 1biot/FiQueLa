@@ -112,8 +112,10 @@ class FileQueryPathValidator
     }
 
     /**
-     * The path of a file on the local file system: the file itself, or a `file://` URL
-     * without its scheme; `null` for any other stream (`php://output`, `s3://…`).
+     * The path of a file on the local file system, as PHP opens it: the file itself, or
+     * the path of a `file://` URL (`file:///data/out.csv` and `file://localhost/data/out.csv`
+     * are `/data/out.csv`); `null` for any other stream (`php://output`, `s3://…`) and for
+     * a `file://` URL with another host, which PHP does not open.
      */
     public static function localPath(string $file): ?string
     {
@@ -121,7 +123,22 @@ class FileQueryPathValidator
         if (preg_match('~^([a-z0-9+.\-]{2,})://~i', $file, $match) !== 1) {
             return $file;
         }
-        return strtolower($match[1]) === 'file' ? substr($file, strlen($match[0])) : null;
+        if (strtolower($match[1]) !== 'file') {
+            return null;
+        }
+
+        // As php_stream_locate_url_wrapper(): the host is empty or localhost, and the
+        // slashes before the path are one; on Windows `file://C:/data` is `C:/data`.
+        $rest = substr($file, strlen($match[0]));
+        if (strncasecmp($rest, 'localhost/', 10) === 0) {
+            $rest = substr($rest, 9);
+        }
+        $windows = DIRECTORY_SEPARATOR === '\\';
+        if ($rest !== '' && $rest[0] !== '/' && !($windows && ($rest[1] ?? '') === ':')) {
+            return null;
+        }
+        $rest = ltrim($rest, '/');
+        return $windows && ($rest[1] ?? '') === ':' ? $rest : '/' . $rest;
     }
 
     /** As many symlinks as Linux follows in one path; more, or a loop, is refused. */

@@ -284,7 +284,8 @@ appears only once all of them are written. It is created with `link()`, which ne
 created meanwhile, so the folder must be on a file system with hard links and `link()` must not be disabled. When the
 query fails, nothing of it is left: neither the temporary file nor the folders it created, so the corrected query can
 write the same file. A write that fails, as on a full disk, fails the query in every format. The target's path is
-resolved as the file system resolves it, each `..` after the part before it. With the PHP API, a target that is a stream
+resolved as the file system resolves it, each `..` after the part before it, and a `file://` URL is the path PHP opens
+for it. With the PHP API, `into()` returns the file query of the file written, and a target that is a stream
 (`into('csv("php://output")')`, a stream wrapper) is written directly, row by row: it is refused as existing only when
 the stream can tell, and a failed query leaves in it what was written.
 

@@ -3,6 +3,7 @@
 namespace Results;
 
 use FQL\Exception\FileAlreadyExistsException;
+use FQL\Query\Provider;
 use FQL\Results\InMemory;
 use PHPUnit\Framework\TestCase;
 
@@ -61,9 +62,23 @@ class IntoStreamTargetTest extends TestCase
         $target = $this->dir . '/sub/out.ndjson';
         $result = (new InMemory([['id' => 1], ['id' => 2]]))->into(sprintf('ndjson("file://%s")', $target));
 
-        $this->assertSame('file://' . $target, $result?->file);
         $this->assertSame("{\"id\":1}\n{\"id\":2}\n", file_get_contents($target));
         $this->assertSame(['sub/out.ndjson'], $this->filesIn($this->dir));
+        // The file query returned is the file written, and opens it.
+        $this->assertSame(realpath($target), $result?->file);
+        $this->assertSame([['id' => 1], ['id' => 2]], $this->read((string) $result));
+    }
+
+    public function testAFileUrlOnLocalhostIsALocalAbsolutePath(): void
+    {
+        // PHP opens file://localhost/a/b as /a/b.
+        $target = $this->dir . '/out.ndjson';
+        $result = (new InMemory([['id' => 1], ['id' => 2]]))->into(sprintf('ndjson("file://localhost%s")', $target));
+
+        $this->assertSame("{\"id\":1}\n{\"id\":2}\n", file_get_contents($target));
+        $this->assertSame(['out.ndjson'], $this->filesIn($this->dir), 'No folder localhost in the current folder');
+        $this->assertSame(realpath($target), $result?->file);
+        $this->assertSame([['id' => 1], ['id' => 2]], $this->read((string) $result));
     }
 
     public function testASpreadsheetAtAFileUrlIsChecked(): void
@@ -91,6 +106,14 @@ class IntoStreamTargetTest extends TestCase
         }
         $this->assertSame('keep', file_get_contents($target));
         $this->assertSame(['out.json'], $this->filesIn($this->dir));
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function read(string $fileQuery): array
+    {
+        return iterator_to_array(Provider::fromFileQuery($fileQuery)->execute()->fetchAll(), false);
     }
 
     /**

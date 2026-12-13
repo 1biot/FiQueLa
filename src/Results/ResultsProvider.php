@@ -197,9 +197,15 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
      * and the writer is closed. When reading or writing a row fails, the exception is
      * passed on and what this call created is removed: the temporary file and the
      * folders it made for the target, when they are empty. The target is created with
-     * `link()`, see {@see publish()}. A `file://` URL is a path like any other. The path is
-     * resolved as the file system resolves it, each `..` after the part before it
+     * `link()`, see {@see publish()}. A `file://` URL is the path PHP opens for it
+     * ({@see FileQueryPathValidator::localPath()}). The path is resolved as the file system
+     * resolves it, each `..` after the part before it
      * ({@see FileQueryPathValidator::resolveWritePath()}), and the file is written there.
+     *
+     * The file query returned is the target with the format, parameters and selector of
+     * the file written. Its file is the target as given, or the path of the file written
+     * when the target is a `file://` URL or has a `..`, which reading it may not resolve
+     * as writing did (`missing/../existing/out.csv`).
      *
      * A target that is a stream (`php://output`, a stream wrapper such as `s3://`) cannot
      * be written aside and created at the end: it is written directly, row by row; it is
@@ -265,7 +271,8 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
             throw $e;
         }
 
-        return $writer->getFileQuery()->withFile($target);
+        $opensTheFile = $path === $target && preg_match('~(?:^|[\\\\/])\.\.(?:[\\\\/]|$)~', $path) !== 1;
+        return $writer->getFileQuery()->withFile($opensTheFile ? $target : $file);
     }
 
     /**
