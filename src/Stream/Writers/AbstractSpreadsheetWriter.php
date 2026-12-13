@@ -2,8 +2,11 @@
 
 namespace FQL\Stream\Writers;
 
+use FQL\Exception\UnableOpenFileException;
+use FQL\Exception\UnexpectedValueException;
 use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
+use FQL\Utils\FileQueryPathValidator;
 use OpenSpout\Common\Entity\Cell;
 use OpenSpout\Common\Entity\Row;
 use OpenSpout\Common\Entity\Style\Style;
@@ -20,6 +23,7 @@ abstract class AbstractSpreadsheetWriter implements Writer
     private string $sheetName;
     private int $startColumnIndex;
     private int $startRow;
+    private int $rows = 0;
 
     public function __construct(protected readonly FileQuery $fileQuery)
     {
@@ -36,32 +40,70 @@ abstract class AbstractSpreadsheetWriter implements Writer
 
     /**
      * @param array<int|string, mixed> $row
+     * @throws UnexpectedValueException when a text is not valid UTF-8 or a nested value
+     *     cannot be written as JSON (OpenSpout would write an empty cell or a boolean)
      */
     public function write(array $row): void
     {
+        $this->rows++;
+        // An integer key (a CSV read with useHeader: "0") is the text header "0", "1", …
+        $headers = $this->headers ?? array_map('strval', array_keys($row));
+        $ordered = [];
+        foreach ($headers as $header) {
+            if ($this->headers === null && !mb_check_encoding($header, 'UTF-8')) {
+                throw new UnexpectedValueException(sprintf(
+                    'Cannot write row %d to the spreadsheet: the column name "%s" is not valid UTF-8; '
+                        . 'read the source with its encoding',
+                    $this->rows,
+                    mb_convert_encoding($header, 'UTF-8', 'UTF-8')
+                ));
+            }
+            $ordered[] = $this->cellValue($row[$header] ?? null, $header);
+        }
+
         if (!$this->initialized) {
             $this->initializeStartPosition();
             $this->initialized = true;
         }
-
         if ($this->headers === null) {
-            // An integer key (a CSV read with useHeader: "0") is the text header "0", "1", …
-            $this->headers = array_map('strval', array_keys($row));
+            $this->headers = $headers;
             $headerStyle = new Style();
             $this->writer->addRow($this->buildRow($this->headers, $headerStyle->setFontBold()));
-        }
-
-        $ordered = [];
-        foreach ($this->headers as $header) {
-            $value = $row[$header] ?? null;
-            $ordered[] = is_scalar($value) || $value === null
-                ? $value
-                : json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
 
         $this->writer->addRow($this->buildRow($ordered));
     }
 
+    /**
+     * @throws UnexpectedValueException
+     */
+    private function cellValue(mixed $value, string $header): string|int|float|bool|null
+    {
+        if (!is_scalar($value) && $value !== null) {
+            $value = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($value === false) {
+                throw new UnexpectedValueException(sprintf(
+                    'Cannot write row %d to the spreadsheet: the value of "%s" cannot be written as JSON: %s',
+                    $this->rows,
+                    $header,
+                    json_last_error_msg()
+                ));
+            }
+        }
+        if (is_string($value) && !mb_check_encoding($value, 'UTF-8')) {
+            throw new UnexpectedValueException(sprintf(
+                'Cannot write row %d to the spreadsheet: the value of "%s" is not valid UTF-8; '
+                    . 'read the source with its encoding',
+                $this->rows,
+                $header
+            ));
+        }
+        return $value;
+    }
+
+    /**
+     * @throws UnableOpenFileException when the file is not a whole spreadsheet
+     */
     public function close(): void
     {
         if (!$this->initialized) {
@@ -70,6 +112,7 @@ abstract class AbstractSpreadsheetWriter implements Writer
         }
 
         $this->writer->close();
+        $this->assertWrittenWhole();
     }
 
     public function getFileQuery(): FileQuery
@@ -83,6 +126,32 @@ abstract class AbstractSpreadsheetWriter implements Writer
     }
 
     abstract protected function createWriter(): XlsxFileWriter|OdsFileWriter;
+
+    /**
+     * OpenSpout builds the spreadsheet (a ZIP archive) aside and copies it into the file
+     * on close without checking the copy: on a full disk the file is left empty or cut
+     * short, without an error. The file must open as a consistent ZIP archive. A stream
+     * (`php://output`) cannot be read back: it is not checked.
+     *
+     * @throws UnableOpenFileException
+     */
+    private function assertWrittenWhole(): void
+    {
+        $file = $this->fileQuery->file === null ? null : FileQueryPathValidator::localPath($this->fileQuery->file);
+        if ($file === null) {
+            return;
+        }
+        clearstatcache(true, $file);
+        $zip = new \ZipArchive();
+        // An empty file would open as an empty archive.
+        $opened = (int) @filesize($file) > 0 ? $zip->open($file, \ZipArchive::CHECKCONS) : false;
+        if ($opened !== true) {
+            throw new UnableOpenFileException(
+                sprintf('Failed to write the spreadsheet to "%s"; the file is incomplete.', $file)
+            );
+        }
+        $zip->close();
+    }
 
     /**
      * @param array<int, mixed> $values

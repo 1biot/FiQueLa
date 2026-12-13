@@ -3,6 +3,7 @@
 namespace FQL\Stream\Writers;
 
 use FQL\Exception\InvalidArgumentException;
+use FQL\Exception\UnableOpenFileException;
 use FQL\Exception\UnexpectedValueException;
 use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
@@ -36,6 +37,11 @@ use FQL\Query\FileQuery;
  * does an object whose value cannot be written as JSON. Each value is turned into
  * text once, for the check, and that text is what is written (a `Stringable` is
  * called once).
+ *
+ * The XML is written to the file with `fwrite()` as the rows come, in parts of about
+ * 64 KB and the rest on {@see close()}. A part not written whole, as on a full disk,
+ * throws {@see UnableOpenFileException}, and so does every later write and the
+ * close (the file is incomplete); {@see close()} closes the file either way.
  */
 class XmlWriter implements Writer
 {
@@ -55,16 +61,42 @@ class XmlWriter implements Writer
     private const NOT_XML_CHAR = '/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u';
 
     private \XMLWriter $writer;
+
+    /** Bytes of XML collected before they are written to the file. */
+    private const WRITE_SIZE = 65536;
+
+    /** @var resource|null the file, until {@see close()} */
+    private $handle;
+
+    /** XML built and not written to the file yet. */
+    private string $pending = '';
+
+    /** Why an earlier write failed; every later write fails too. */
+    private ?string $failure = null;
+
+    private int $rows = 0;
     private string $rootElement;
     private string $rowElement;
 
     /** @var array<string, string> key => its XML name, for the keys seen so far */
     private array $names = [];
 
+    /**
+     * @throws UnableOpenFileException when the file cannot be opened
+     */
     public function __construct(private readonly FileQuery $fileQuery)
     {
+        $file = $this->fileQuery->file ?? 'php://memory';
+        $handle = @fopen($file, 'wb');
+        if ($handle === false) {
+            throw new UnableOpenFileException(sprintf('Unable to open XML target "%s" for writing.', $file));
+        }
+        $this->handle = $handle;
+
+        // The XML is built in memory and written to the file by this class, which can
+        // tell when a write fails (\XMLWriter::openUri() does not).
         $this->writer = new \XMLWriter();
-        $this->writer->openUri($this->fileQuery->file ?? 'php://memory');
+        $this->writer->openMemory();
         $this->writer->setIndent(true);
 
         $encoding = (string) $this->fileQuery->getParam('encoding', 'utf-8');
@@ -78,18 +110,46 @@ class XmlWriter implements Writer
      * @param array<int|string, mixed> $row
      * @throws InvalidArgumentException when two keys of one element get the same XML name
      * @throws UnexpectedValueException when a value is not text XML can hold
+     * @throws UnableOpenFileException when the XML is not written to the file whole
      */
     public function write(array $row): void
     {
+        if ($this->handle === null) {
+            throw new UnableOpenFileException(sprintf('Cannot write XML to "%s": the writer is closed.', $this->file()));
+        }
+        if ($this->failure !== null) {
+            throw new UnableOpenFileException($this->failure);
+        }
+        $this->rows++;
         // The whole row is checked first; what is written is the text that was checked.
         $this->writeElement($this->rowElement, $this->prepare($row, $this->rowElement, true), true);
+        $this->pending .= $this->writer->outputMemory();
+        if (strlen($this->pending) >= self::WRITE_SIZE) {
+            $this->writePending(sprintf('at row %d', $this->rows));
+        }
     }
 
+    /**
+     * Ends the document and closes the file; the file is closed also when the end of
+     * the document cannot be written. A second call does nothing.
+     *
+     * @throws UnableOpenFileException when the end of the document is not written whole
+     */
     public function close(): void
     {
-        $this->writer->endElement();
-        $this->writer->endDocument();
-        $this->writer->flush();
+        $handle = $this->handle;
+        if ($handle === null) {
+            return;
+        }
+        try {
+            $this->writer->endElement();
+            $this->writer->endDocument();
+            $this->pending .= $this->writer->outputMemory();
+            $this->writePending('at the end of the document');
+        } finally {
+            fclose($handle);
+            $this->handle = null;
+        }
     }
 
     public function getFileQuery(): FileQuery
@@ -97,6 +157,30 @@ class XmlWriter implements Writer
         return $this->fileQuery->query === null
             ? $this->fileQuery->withQuery($this->rootElement . '.' . $this->rowElement)
             : $this->fileQuery;
+    }
+
+    /**
+     * Writes the XML collected so far to the file, whole, or throws.
+     *
+     * @param string $where where in the document the XML ends, for the message
+     * @throws UnableOpenFileException
+     */
+    private function writePending(string $where): void
+    {
+        if ($this->failure !== null) {
+            throw new UnableOpenFileException($this->failure);
+        }
+        $xml = $this->pending;
+        $this->pending = '';
+        if ($xml !== '' && $this->handle !== null && @fwrite($this->handle, $xml) !== strlen($xml)) {
+            $this->failure = sprintf('Failed to write XML to "%s" %s; the file is incomplete.', $this->file(), $where);
+            throw new UnableOpenFileException($this->failure);
+        }
+    }
+
+    private function file(): string
+    {
+        return $this->fileQuery->file ?? 'php://memory';
     }
 
     /**

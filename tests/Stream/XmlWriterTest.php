@@ -3,6 +3,7 @@
 namespace Stream;
 
 use FQL\Exception\InvalidArgumentException;
+use FQL\Exception\UnableOpenFileException;
 use FQL\Exception\UnexpectedValueException;
 use FQL\Query\FileQuery;
 use FQL\Query\Provider;
@@ -304,6 +305,114 @@ class XmlWriterTest extends TestCase
      *
      * @param list<array<string, mixed>> $rows
      */
+    public function testXmlNotWrittenWholeThrowsAndSoDoesEveryLaterWrite(): void
+    {
+        $this->withShortWrites(function (string $file): void {
+            XmlShortWriteStream::$capacity = 1000;
+            $writer = new XmlWriter(new FileQuery(sprintf('xml("%s").SHOP.ITEM', $file)));
+            // About 1 KB a row: the XML is written in parts of about 64 KB.
+            $failedAt = null;
+            for ($id = 1; $id <= 100 && $failedAt === null; $id++) {
+                try {
+                    $writer->write(['id' => $id, 'text' => str_repeat('x', 1000)]);
+                } catch (UnableOpenFileException $e) {
+                    $failedAt = $id;
+                    $this->assertStringContainsString(sprintf('at row %d', $id), $e->getMessage());
+                }
+            }
+            $this->assertNotNull($failedAt, 'A part not written whole throws');
+
+            // Room again: the file stays incomplete, so nothing more is written.
+            XmlShortWriteStream::$capacity = PHP_INT_MAX;
+            try {
+                $writer->write(['id' => 0]);
+                $this->fail('Expected UnableOpenFileException: the file is incomplete');
+            } catch (UnableOpenFileException $e) {
+                $this->assertStringContainsString('the file is incomplete', $e->getMessage());
+            }
+            try {
+                $writer->close();
+                $this->fail('Expected UnableOpenFileException: the file is incomplete');
+            } catch (UnableOpenFileException $e) {
+                $this->assertStringContainsString('the file is incomplete', $e->getMessage());
+            }
+            $this->assertTrue(XmlShortWriteStream::$closed, 'close() closes the file also when it throws');
+            $this->assertSame(1000, strlen(XmlShortWriteStream::$written));
+            $writer->close();
+        });
+    }
+
+    public function testTheEndOfTheDocumentWrittenInPartThrows(): void
+    {
+        $this->withShortWrites(function (string $file): void {
+            // Room for every row, not for the closing tag of the root element.
+            XmlShortWriteStream::$capacity = strlen($this->xmlOf([['id' => 1]], false)) + 3;
+            $writer = new XmlWriter(new FileQuery(sprintf('xml("%s").SHOP.ITEM', $file)));
+            $writer->write(['id' => 1]);
+            try {
+                $writer->close();
+                $this->fail('Expected UnableOpenFileException');
+            } catch (UnableOpenFileException $e) {
+                $this->assertStringContainsString('at the end of the document', $e->getMessage());
+            }
+            $this->assertTrue(XmlShortWriteStream::$closed, 'close() closes the file also when it throws');
+        });
+    }
+
+    public function testCloseReleasesTheFile(): void
+    {
+        $this->withShortWrites(function (string $file): void {
+            XmlShortWriteStream::$capacity = PHP_INT_MAX;
+            $writer = new XmlWriter(new FileQuery(sprintf('xml("%s").SHOP.ITEM', $file)));
+            $writer->write(['id' => 1]);
+            $writer->close();
+            // The writer is still referenced: the file must be closed by close() itself
+            // (a file kept open cannot be removed or replaced on Windows).
+            $this->assertTrue(XmlShortWriteStream::$closed);
+            $this->assertSame($this->xmlOf([['id' => 1]], true), XmlShortWriteStream::$written);
+            $writer->close();
+            $this->expectException(UnableOpenFileException::class);
+            $this->expectExceptionMessage('the writer is closed');
+            $writer->write(['id' => 2]);
+        });
+    }
+
+    public function testAFileThatCannotBeOpenedThrows(): void
+    {
+        $this->expectException(UnableOpenFileException::class);
+        new XmlWriter(new FileQuery(sprintf('xml(%s/missing-folder/out.xml)', sys_get_temp_dir())));
+    }
+
+    /**
+     * The XML a writer writes to a plain file for these rows: the whole document, or
+     * only what comes before the closing tag of the root element.
+     *
+     * @param list<array<string, mixed>> $rows
+     */
+    private function xmlOf(array $rows, bool $closed): string
+    {
+        $writer = new XmlWriter(new FileQuery(sprintf('xml(%s).SHOP.ITEM', $this->target)));
+        foreach ($rows as $row) {
+            $writer->write($row);
+        }
+        $writer->close();
+        $xml = (string) file_get_contents($this->target);
+        unlink($this->target);
+        return $closed ? $xml : substr($xml, 0, (int) strrpos($xml, '</SHOP>'));
+    }
+
+    private function withShortWrites(callable $test): void
+    {
+        stream_wrapper_register('fql-xml-short', XmlShortWriteStream::class);
+        XmlShortWriteStream::$written = '';
+        XmlShortWriteStream::$closed = false;
+        try {
+            $test('fql-xml-short://out.xml');
+        } finally {
+            stream_wrapper_unregister('fql-xml-short');
+        }
+    }
+
     private function write(array $rows): string
     {
         $writer = new XmlWriter(new FileQuery(sprintf('xml(%s).SHOP.ITEM', $this->target)));
@@ -333,5 +442,39 @@ final class XmlWriterChangingText implements \Stringable
     public function __toString(): string
     {
         return ++$this->calls === 1 ? $this->text : "changed\x01";
+    }
+}
+
+/** @internal A stream that takes only so many bytes. */
+final class XmlShortWriteStream
+{
+    public static int $capacity = 0;
+    public static string $written = '';
+    public static bool $closed = false;
+
+    /** @var resource|null */
+    public $context;
+
+    public function stream_open(string $path, string $mode, int $options, ?string &$openedPath): bool
+    {
+        return true;
+    }
+
+    public function stream_write(string $data): int
+    {
+        $room = max(0, self::$capacity - strlen(self::$written));
+        $taken = substr($data, 0, $room);
+        self::$written .= $taken;
+        return strlen($taken);
+    }
+
+    public function stream_flush(): bool
+    {
+        return true;
+    }
+
+    public function stream_close(): void
+    {
+        self::$closed = true;
     }
 }
