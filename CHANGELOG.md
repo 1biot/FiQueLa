@@ -42,6 +42,11 @@
   nor others may write, otherwise the registry is built from the neon files every time.
   A cache folder must be writable itself now: a writable cache file in a read-only folder
   is no longer used.
+- **`INTO` needs hard links in the target's folder.** The target is created with `link()`
+  from a temporary file in the same folder (see Fixed). Where `link()` is disabled
+  (`disable_functions`) or the file system has no hard links (FAT, exFAT, some network and
+  FUSE file systems), `INTO` throws `UnableOpenFileException` naming `link()` and writes
+  nothing.
 - **The function registry cache needs `ext-posix` and is not used on Windows.** Without the
   owner of the cache file it cannot be trusted, so the registry is built from the neon files
   in every process there. `ext-posix` (`posix_geteuid()`) is now in `suggest`. Reading the
@@ -57,17 +62,18 @@
   was included without a check, so whoever could write to the cache folder (the shared temp
   directory) ran code in the next process that bootstrapped the registry. The cache is data
   now: `fiquela-functions.cache.json`, read with `json_decode()` and used only when its
-  version, its source list and both maps (upper-cased names to class names) are what the
-  registry writes; anything else means a build from the neon files. The PHP file of 3.10.0
+  version, its source list and its map of upper-cased names to class names, in the order
+  the sources register them, are what the registry writes; anything else means a build from
+  the neon files. The PHP file of 3.10.0
   and older is never read and can be deleted. A cache file is read only when it is a regular
   file (not a symlink) owned by the current user that neither group nor others may write,
   and the file read is the file checked; without `ext-posix` and on Windows, where the owner
   cannot be checked, there is no cache. Once the file is trusted, every class it lists must
-  be what `register()` accepts under that name (a function of its kind, not of the other,
+  be what `register()` accepts under that name (a scalar or an aggregate function, not both,
   whose `name()` is the name), otherwise the registry is built from the neon files too. The
-  classes are checked and added one by one, scalars first, as the neon files add them, so a
-  `name()` that asks the registry (`FunctionRegistry::has('LOWER')`) gets an answer from the
-  functions added so far instead of starting another bootstrap. The cache is written to a
+  classes are checked and added one by one in the order the sources registered them, so a
+  `name()` that asks the registry (`FunctionRegistry::has('COUNT')`) sees the functions it
+  saw when the neon files were read, and never starts another bootstrap. The cache is written to a
   temporary file in the same folder and renamed over the old one, so no process reads a
   half-written file and a symlink in its place is replaced instead of written through (it
   overwrote the file it pointed to).
@@ -116,11 +122,20 @@
   the target kept the rows written so far as valid JSON or closed XML, and the corrected
   query on the same path threw `FileAlreadyExistsException`. The rows go to a hidden
   temporary file in the target's folder now (`.fiquela-<random>.tmp`), and the target
-  appears only after every row is written and the writer is closed; it is moved there
-  without replacing a file that appeared meanwhile. On an error the original exception is
-  passed on, and the temporary file and the folders this export created (when empty) are
-  removed. Rows still stream to the file, and an existing target is still refused before
-  anything is written.
+  appears only after every row is written and the writer is closed. It is created with
+  `link()`, which in one step refuses a target that exists, so a file another process
+  created meanwhile is never replaced (`FileAlreadyExistsException`). On an error the
+  original exception is passed on, and the temporary file and the folders this export
+  created (when empty) are removed. Rows still stream to the file, and an existing target
+  is still refused before anything is written.
+- **The JSON and NDJSON writers left out what they could not write.** The NDJSON writer
+  skipped a row `json_encode()` could not encode (invalid UTF-8) and ignored a failed or
+  partial `fwrite()`, so an export with such a row in the middle succeeded without it; a
+  target it could not open was written as nothing, without an error. The JSON writer wrote
+  nothing when the rows could not be encoded. Both throw now: `UnexpectedValueException`
+  with the JSON error for a row that is not valid JSON (NDJSON names the row), and
+  `UnableOpenFileException` for a target that cannot be opened or data not written whole,
+  so the export fails and leaves no file.
 - **A drive letter followed by a backslash (`C:\data\a.json`) was a relative path** in
   `FileQueryPathValidator`; only `C:/data` was absolute. Both are absolute now, with the
   drive letter upper-cased.
