@@ -5,6 +5,7 @@ namespace Results;
 use FQL\Exception\FileAlreadyExistsException;
 use FQL\Exception\InvalidArgumentException;
 use FQL\Exception\QueryLogicException;
+use FQL\Exception\UnableOpenFileException;
 use FQL\Exception\UnexpectedValueException;
 use FQL\Query\FileQuery;
 use FQL\Results\InMemory;
@@ -122,6 +123,79 @@ class IntoFailureTest extends TestCase
             $rows
         );
         $this->assertSame([basename($target)], $this->filesIn($this->dir . '/out'));
+    }
+
+    public function testConcurrentExportsToOneTargetKeepTheOneThatFinishedFirst(): void
+    {
+        // While the first export reads its rows, a second one writes the same target.
+        $target = $this->dir . '/out/ids.csv';
+        $first = new class ([['id' => 1], ['id' => 2]], $target) extends InMemory {
+            /**
+             * @param list<array<string, int>> $rows
+             */
+            public function __construct(private readonly array $rows, private readonly string $target)
+            {
+                parent::__construct($rows);
+            }
+
+            public function getIterator(): \Traversable
+            {
+                foreach ($this->rows as $i => $row) {
+                    if ($i === 1) {
+                        (new InMemory([['id' => 'second']]))->into(new FileQuery(sprintf('csv(%s)', $this->target)));
+                    }
+                    yield $row;
+                }
+            }
+        };
+
+        try {
+            $first->into(new FileQuery(sprintf('csv(%s)', $target)));
+            $this->fail('Expected FileAlreadyExistsException');
+        } catch (FileAlreadyExistsException) {
+        }
+        $this->assertSame("id\nsecond\n", file_get_contents($target));
+        $this->assertSame(['ids.csv'], $this->filesIn($this->dir . '/out'));
+    }
+
+    public function testWithoutLinkTheExportFailsAndLeavesNothing(): void
+    {
+        // link() is the only way the target is created without replacing a file that
+        // appears meanwhile; without it nothing is written.
+        mkdir($this->dir . '/kept');
+        $autoload = realpath(__DIR__ . '/../../vendor/autoload.php');
+        $this->assertIsString($autoload);
+        $script = $this->dir . '/no-link.php';
+        file_put_contents($script, '<?php
+require ' . var_export($autoload, true) . ';
+$report = [];
+foreach (["new/deeper/ids.csv", "kept/ids.csv"] as $target) {
+    try {
+        (new \FQL\Results\InMemory([["id" => 1]]))->into(sprintf("csv(%s/%s)", ' . var_export($this->dir, true) . ', $target));
+        $report[] = "written";
+    } catch (\Throwable $e) {
+        $report[] = get_class($e) . ": " . $e->getMessage();
+    }
+}
+echo json_encode($report, JSON_UNESCAPED_SLASHES);
+');
+        $output = [];
+        exec(
+            escapeshellarg(PHP_BINARY) . ' -d disable_functions=link ' . escapeshellarg($script) . ' 2>&1',
+            $output,
+            $exitCode
+        );
+        $this->assertSame(0, $exitCode, implode("\n", $output));
+        $report = json_decode(implode("\n", $output), true);
+        $this->assertIsArray($report, implode("\n", $output));
+        $this->assertCount(2, $report);
+        foreach ($report as $line) {
+            $this->assertIsString($line);
+            $this->assertStringStartsWith(UnableOpenFileException::class . ': ', $line);
+            $this->assertStringContainsString('link()', $line);
+        }
+        $this->assertDirectoryDoesNotExist($this->dir . '/new');
+        $this->assertSame([], $this->filesIn($this->dir . '/kept'));
     }
 
     public function testAFailedExportRemovesTheFoldersItCreated(): void

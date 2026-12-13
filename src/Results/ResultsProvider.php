@@ -194,9 +194,11 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
      * in the target's folder, and the target appears only once all of them are written
      * and the writer is closed. When reading or writing a row fails, the exception is
      * passed on and what this call created is removed: the temporary file and the
-     * folders it made for the target, when they are empty.
+     * folders it made for the target, when they are empty. The target is created with
+     * `link()`, see {@see publish()}.
      *
      * @throws FileAlreadyExistsException when the target exists, or appears while writing
+     * @throws UnableOpenFileException when the target cannot be created with `link()`
      * @throws \FQL\Exception\FileQueryException
      * @throws \FQL\Exception\InvalidFormatException
      */
@@ -270,27 +272,41 @@ abstract class ResultsProvider implements Results, \IteratorAggregate
     }
 
     /**
-     * Moves the written file to the target, without replacing a file that appeared there
-     * meanwhile: `link()` refuses a target that exists. Where a hard link cannot be made
-     * (some network file systems, `link()` disabled), the file is renamed once the
-     * target is checked to be still free.
+     * Creates the target as a hard link to the written file with `link()`, which in one
+     * step creates it only when nothing is there: a file another process created
+     * meanwhile is never replaced. There is no fallback (a check and `rename()` would
+     * replace a file created between the two): without `link()`, disabled or refused by
+     * a file system without hard links, the export fails.
      *
-     * @throws FileAlreadyExistsException
-     * @throws UnableOpenFileException
+     * @throws FileAlreadyExistsException when the target appeared while writing
+     * @throws UnableOpenFileException when the target cannot be created this way
      */
     private static function publish(string $temporary, string $target): void
     {
-        if (function_exists('link') && @link($temporary, $target)) {
+        if (!function_exists('link')) {
+            throw new UnableOpenFileException(sprintf(
+                'Cannot create "%s": INTO creates the target with link(), so that a file that appears '
+                . 'meanwhile is never replaced, and link() is disabled.',
+                $target
+            ));
+        }
+        error_clear_last();
+        if (@link($temporary, $target)) {
             @unlink($temporary);
             return;
         }
+        $reason = error_get_last()['message'] ?? 'unknown error';
         clearstatcache(true, $target);
         if (file_exists($target) || is_link($target)) {
             throw FileAlreadyExistsException::forPath($target);
         }
-        if (!@rename($temporary, $target)) {
-            throw new UnableOpenFileException(sprintf('Unable to move the written file to "%s".', $target));
-        }
+        throw new UnableOpenFileException(sprintf(
+            'Cannot create "%s": INTO creates the target with link(), so that a file that appears '
+            . 'meanwhile is never replaced, and it failed (%s); the folder must be on a file system '
+            . 'with hard links.',
+            $target,
+            $reason
+        ));
     }
 
     protected function getLastIntoWriteCount(): int
