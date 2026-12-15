@@ -1,5 +1,40 @@
 # Changelog
 
+## [3.12.0]
+
+> CSV, XLSX and ODS exports have every column of the rows, not only those of the first row;
+> XLSX and ODS write text as text, never as a formula; CSV writes booleans as `true` and
+> `false`; REGEXP reads a pattern as written and throws for one it cannot use.
+
+### Changed
+
+- **REGEXP takes only `/pattern/flags` as delimited.** Any pattern that started and ended with
+  the same character other than a letter or digit was read as delimited, so `REGEXP ",r,"`
+  matched "New York" (the pattern `r`) and `REGEXP "#price#"` matched "price". Only slashes
+  delimit now (`/^h/i`, as before); any other pattern is put in slashes, and a slash in it
+  that is not escaped yet is escaped (`a/b` matches "a/b").
+- **REGEXP and NOT REGEXP throw for a pattern they cannot use.** A pattern that is not valid
+  (`(abc`) or that PCRE cannot finish (the backtracking limit) was no match, so NOT REGEXP
+  returned every row. They throw `InvalidArgumentException` naming the pattern and PCRE's
+  error now.
+- **CSV writes a boolean as `true` or `false`.** `fputcsv()` wrote `true` as `1` and `false` as
+  an empty field, the same as null, so a `false` could not be told from a missing value.
+
+### Fixed
+
+- **CSV, XLSX and ODS exports took their columns from the first row.** A column that only a
+  later row had was left out of the file without an error: JSON `{"a":1}` then
+  `{"a":2,"later":"x"}` exported `INTO csv(out.csv)` had no `later`. The header has the
+  columns of every row now, in the order they first appear; a row without a column has an
+  empty cell in it. The writers keep the rows (serialized, in `php://temp`: in memory up to
+  2 MB, then in a temporary file) and write the file when they close, so a CSV is written to
+  its target on `close()` and not in parts while the rows come (new internal
+  `Stream\Writers\RowSpool`).
+- **XLSX and ODS exports wrote text starting with `=` as a formula.** OpenSpout's
+  `Cell::fromValue()` makes a formula cell of such text, so `=HYPERLINK("…")` from a source
+  file became a working link in Excel, and the ODS file was not valid XML. Text, column names
+  included, is written as a text cell.
+
 ## [3.11.0]
 
 > Fixes for queries that gave a wrong result without an error, or ran code they should not:
