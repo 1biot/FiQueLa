@@ -272,6 +272,18 @@ class EnumEdgeTest extends TestCase
         $this->assertTrue(Operator::REGEXP->evaluate('#price#', '#price#'));
     }
 
+    public function testOperatorRegexpWithTheSameLetterAtBothEndsIsThePattern(): void
+    {
+        // "sales" used to be read as "ale" between "s" delimiters, which PCRE refuses,
+        // so it matched nothing and NOT REGEXP matched every row.
+        $this->assertTrue(Operator::REGEXP->evaluate('sales report', 'sales'));
+        $this->assertTrue(Operator::REGEXP->evaluate('abca', '^abca$'));
+        $this->assertTrue(Operator::REGEXP->evaluate('abca', 'abca'));
+        $this->assertFalse(Operator::REGEXP->evaluate('bc', 'abca'));
+        $this->assertFalse(Operator::NOT_REGEXP->evaluate('sales report', 'sales'));
+        $this->assertTrue(Operator::NOT_REGEXP->evaluate('marketing', 'sales'));
+    }
+
     public function testOperatorRegexpEscapesSlashesInThePattern(): void
     {
         $this->assertTrue(Operator::REGEXP->evaluate('a/b', 'a/b'));
