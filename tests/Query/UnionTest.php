@@ -216,6 +216,110 @@ class UnionTest extends TestCase
         $this->assertSame([1, 3, 5], array_column($rows, 'id'));
     }
 
+    public function testUnionAfterUnionAllDeduplicatesEveryBranchBeforeIt(): void
+    {
+        // `A UNION ALL B UNION C` is `(A UNION ALL B) UNION C`: the UNION removes
+        // the duplicates that A and B share, too.
+        $rows = iterator_to_array(
+            $this->catalogIds('id', Operator::LESS_THAN_OR_EQUAL, 2)
+                ->unionAll($this->catalogIds('id', Operator::LESS_THAN_OR_EQUAL, 2))
+                ->union($this->catalogIds('id', Operator::EQUAL, 3))
+                ->execute()
+                ->fetchAll(),
+            false
+        );
+
+        $this->assertSame([1, 2, 3], array_column($rows, 'id'));
+    }
+
+    public function testUnionAllAfterUnionKeepsItsDuplicates(): void
+    {
+        // `A UNION B UNION ALL C` is `(A UNION B) UNION ALL C`: C is appended as it is.
+        $rows = iterator_to_array(
+            $this->catalogIds('id', Operator::LESS_THAN_OR_EQUAL, 2)
+                ->union($this->catalogIds('id', Operator::GREATER_THAN_OR_EQUAL, 2))
+                ->unionAll($this->catalogIds('id', Operator::LESS_THAN_OR_EQUAL, 2))
+                ->execute()
+                ->fetchAll(),
+            false
+        );
+
+        $this->assertSame([1, 2, 3, 4, 1, 2], array_column($rows, 'id'));
+    }
+
+    public function testUnionAllOnlyKeepsEveryDuplicate(): void
+    {
+        $rows = iterator_to_array(
+            $this->catalogIds('id', Operator::EQUAL, 1)
+                ->unionAll($this->catalogIds('id', Operator::EQUAL, 1))
+                ->unionAll($this->catalogIds('id', Operator::EQUAL, 1))
+                ->execute()
+                ->fetchAll(),
+            false
+        );
+
+        $this->assertSame([1, 1, 1], array_column($rows, 'id'));
+    }
+
+    public function testUnionAfterUnionAllDeduplicatesRowsOfTheFirstBranch(): void
+    {
+        // The first branch alone has duplicates (cat a, b, a, b); the final UNION removes them.
+        $rows = iterator_to_array(
+            $this->catalog()->query()->select('cat')->from('data')
+                ->unionAll($this->catalog()->query()->select('cat')->from('data')->where('cat', Operator::EQUAL, 'a'))
+                ->union($this->catalog()->query()->select('cat')->from('data')->where('id', Operator::EQUAL, 99))
+                ->execute()
+                ->fetchAll(),
+            false
+        );
+
+        $this->assertSame(['a', 'b'], array_column($rows, 'cat'));
+    }
+
+    public function testFqlStringUnionAfterUnionAll(): void
+    {
+        $jsonFile = realpath(__DIR__ . '/../../examples/data/products.json');
+        $branch = 'SELECT id FROM json(' . $jsonFile . ').data.products WHERE id %s';
+
+        $sql = sprintf($branch, '<= 2') . ' UNION ALL ' . sprintf($branch, '<= 2')
+            . ' UNION ' . sprintf($branch, '= 3')
+            . ' UNION ALL ' . sprintf($branch, '= 1');
+        $rows = iterator_to_array(SqlProvider::compile($sql)->toQuery()->execute()->fetchAll(), false);
+
+        $this->assertSame([1, 2, 3, 1], array_column($rows, 'id'));
+    }
+
+    public function testFqlStringKeepsOrderByAndLimitOfAMiddleBranch(): void
+    {
+        $users = 'json(' . realpath(__DIR__ . '/../../examples/data/users.json') . ').data.users';
+
+        $sql = "SELECT id FROM $users WHERE id = 1"
+            . " UNION ALL SELECT id FROM $users ORDER BY id DESC LIMIT 1"
+            . " UNION SELECT id FROM $users WHERE id <= 2";
+        $rows = iterator_to_array(SqlProvider::compile($sql)->toQuery()->execute()->fetchAll(), false);
+
+        $this->assertSame([1, 4, 2], array_column($rows, 'id'));
+    }
+
+    public function testFqlStringBranchWithItsOwnWithKeepsItsUnions(): void
+    {
+        // The UNION after the branch's WITH reads its CTE, so it stays inside that
+        // branch: `A UNION ALL (x UNION x)`, not `(A UNION ALL x) UNION x`.
+        $users = 'json(' . realpath(__DIR__ . '/../../examples/data/users.json') . ').data.users';
+
+        $sql = "SELECT id FROM $users WHERE id = 1"
+            . " UNION ALL WITH x AS (SELECT id FROM $users WHERE id = 1) SELECT id FROM x"
+            . ' UNION SELECT id FROM x';
+        $rows = iterator_to_array(SqlProvider::compile($sql)->toQuery()->execute()->fetchAll(), false);
+
+        $this->assertSame([1, 1], array_column($rows, 'id'));
+    }
+
+    private function catalogIds(string $field, Operator $operator, int $value): \FQL\Interface\Query
+    {
+        return $this->catalog()->query()->select('id')->from('data')->where($field, $operator, $value);
+    }
+
     private const CATALOG = '{"data":[{"id":1,"price":300,"cat":"a"},{"id":2,"price":100,"cat":"b"},'
         . '{"id":3,"price":500,"cat":"a"},{"id":4,"price":200,"cat":"b"}]}';
 

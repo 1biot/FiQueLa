@@ -167,7 +167,7 @@ WHERE price < 100
 
 ### WITH — named, reusable sub-queries (CTE)
 
-Declare one or more Common Table Expressions before the main `SELECT`, then reference them by name in `FROM`, `JOIN`, or `UNION` branches. Each CTE is materialised once and shared between references — perfect for self-joins or eliminating repetition across `UNION` branches.
+Declare one or more Common Table Expressions before the main `SELECT`, then reference them by name in `FROM`, `JOIN`, or `UNION` branches. A CTE is read lazily: its body runs only when the outer query reads it, and its rows stream from the source file unless the body has a `JOIN` or `ORDER BY`. A CTE referenced more than once runs once: its rows are kept serialized (in memory up to 8 MB, in a temporary file past it) and every reference replays them — perfect for self-joins or eliminating repetition across `UNION` branches.
 
 ```sql
 WITH expensive AS (

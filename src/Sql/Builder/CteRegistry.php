@@ -5,7 +5,7 @@ namespace FQL\Sql\Builder;
 use FQL\Exception;
 use FQL\Interface;
 use FQL\Sql\Ast\Node\CommonTableExpressionNode;
-use FQL\Stream\ResultStreamProvider;
+use FQL\Stream\QueryResultStreamProvider;
 
 /**
  * Per-build registry of Common Table Expressions.
@@ -16,25 +16,23 @@ use FQL\Stream\ResultStreamProvider;
  *
  * ## Resolution strategy
  *
- * The registry weighs **memory** (materialisation buffers all rows in process
- * RAM) against **correctness** (FROM position requires a fresh Query to avoid
- * SELECT field collisions between inner CTE body and outer statement) and
- * **CPU** (multi-reference CTEs win from caching the body's result):
+ * No CTE is read into memory while the query is built. A CTE body runs only
+ * when the outer statement reads it, through a {@see QueryResultStreamProvider}:
+ * a body without JOIN or ORDER BY streams its rows straight from the source
+ * file, a body with JOIN or ORDER BY returns the in-memory result it needs
+ * anyway, and that result is kept for every later read.
  *
- *  - **Already cached** → return a fresh Query over the cached in-memory stream.
- *  - **FROM position** (`$needsMaterialization = true`) → materialise and cache.
- *    Required: a FROM-position CTE feeds its result through the outer SELECT,
- *    which adds more clauses on the *same* Query instance; if the inner CTE
- *    body already declared fields, those would collide with the outer SELECT.
- *    Materialisation re-anchors the outer onto a clean Query bound to an
- *    `ArrayIterator` of rows.
- *  - **JOIN/UNION position with multi-reference** (refCount ≥ 2) → materialise
- *    on first hit, cache for subsequent references. Avoids rebuilding the body
- *    multiple times.
+ *  - **FROM position** (`$fromPosition = true`) → a fresh Query over a
+ *    {@see QueryResultStreamProvider}. The outer SELECT/WHERE/etc. are added to
+ *    that fresh Query, never to the CTE body, so the body's own SELECT fields
+ *    cannot collide with the outer ones.
+ *  - **Referenced two or more times** (refCount ≥ 2) → one replaying provider
+ *    per CTE, shared by every reference: the body runs once, its rows are kept
+ *    serialized (in memory up to 8 MB, in a temporary file past it) and every
+ *    reference replays them instead of parsing the source file again.
  *  - **JOIN/UNION position with a single reference** (refCount == 1) → **inline**:
- *    build the body fresh, return it directly, do **not** cache. JOIN and UNION
- *    consume the Query opaquely (no clause-merging into it), so no collision is
- *    possible and we save the materialisation buffer entirely.
+ *    build the body fresh and return it directly. JOIN and UNION consume the
+ *    Query opaquely (no clause-merging into it), so no collision is possible.
  *
  * Lifecycle is scoped to a single `QueryBuildingVisitor::build()` invocation —
  * no global state, no thread-safety concerns.
@@ -50,11 +48,11 @@ final class CteRegistry
     /** @var array<string, int> */
     private array $referenceCounts;
 
-    /** @var array<string, Interface\Stream> */
-    private array $materialized = [];
+    /** @var array<string, QueryResultStreamProvider> */
+    private array $providers = [];
 
     /**
-     * Cache of the pre-materialisation CTE body Queries, keyed by CTE name.
+     * Cache of the CTE body Queries, keyed by CTE name.
      * Populated lazily by {@see resolve()} on the first resolution of each name
      * so {@see QueryBuildingVisitor} can attach them to the outer Query for
      * toString fidelity (WITH clause rendering) without rebuilding the bodies.
@@ -90,12 +88,12 @@ final class CteRegistry
 
     /**
      * Resolves a CTE reference into a Query — see class doc for the
-     * materialise-vs-inline decision matrix.
+     * inline-vs-provider decision matrix.
      *
      * @param callable(CommonTableExpressionNode): Interface\Query $builder
      *     Callback that builds the CTE body via the enclosing visitor (passing it
      *     in keeps this registry decoupled from {@see QueryBuildingVisitor}).
-     * @param bool $needsMaterialization
+     * @param bool $fromPosition
      *     Caller-asserted requirement that the returned Query must be a fresh,
      *     clause-mergeable instance (FROM position). Single-reference JOIN/UNION
      *     callers pass `false` to opt into inline-without-cache.
@@ -103,7 +101,7 @@ final class CteRegistry
      * @throws Exception\QueryLogicException
      * @throws Exception\InvalidFormatException
      */
-    public function resolve(string $name, callable $builder, bool $needsMaterialization): Interface\Query
+    public function resolve(string $name, callable $builder, bool $fromPosition): Interface\Query
     {
         $definition = $this->definitions[$name] ?? null;
         if ($definition === null) {
@@ -112,48 +110,41 @@ final class CteRegistry
             );
         }
 
-        // Cache hit — reuse the materialised stream regardless of position.
-        if (isset($this->materialized[$name])) {
-            return $this->openMaterialisedQuery($name);
-        }
-
-        $shouldMaterialize = $needsMaterialization || $this->referenceCount($name) >= 2;
-
-        if (!$shouldMaterialize) {
-            // Inline path: hand back the freshly-built CTE Query directly. The caller
-            // (JOIN or UNION) consumes it opaquely and never tries to merge further
-            // clauses into it, so neither field-collision nor extra memory is at risk.
-            $this->guardCycle($name);
-            $this->resolving[$name] = true;
-            try {
-                $body = $builder($definition);
-                $this->resolvedBodies[$name] ??= $body;
-                return $body;
-            } finally {
-                unset($this->resolving[$name]);
-            }
+        // Cache hit — another reference to the same CTE shares its provider.
+        if (isset($this->providers[$name])) {
+            return $this->openProviderQuery($name);
         }
 
         $this->guardCycle($name);
         $this->resolving[$name] = true;
         try {
-            $query = $builder($definition);
-            $this->resolvedBodies[$name] ??= $query;
-            /** @var array<int, array<int|string, array<int|string, mixed>|bool|float|int|string|null>> $rows */
-            $rows = iterator_to_array($query->execute()->fetchAll(), false);
-            // Tag the stream with the CTE name so consuming Query toString renders
-            // `FROM <name>` instead of the generic `FROM results(memory)`. The
-            // resulting SQL round-trips through the parser thanks to the WITH
-            // clause that {@see QueryBuildingVisitor} attaches to the outer Query.
-            $this->materialized[$name] = new ResultStreamProvider(new \ArrayIterator($rows), $name);
+            $body = $builder($definition);
         } finally {
             unset($this->resolving[$name]);
         }
-        return $this->openMaterialisedQuery($name);
+        $this->resolvedBodies[$name] ??= $body;
+
+        if (!$fromPosition && $this->referenceCount($name) < 2) {
+            // Inline path: hand back the freshly-built CTE Query directly. The caller
+            // (JOIN or UNION) consumes it opaquely and never tries to merge further
+            // clauses into it.
+            return $body;
+        }
+
+        // Tag the stream with the CTE name so consuming Query toString renders
+        // `FROM <name>` instead of a generic source. The resulting SQL round-trips
+        // through the parser thanks to the WITH clause that
+        // {@see QueryBuildingVisitor} attaches to the outer Query.
+        $this->providers[$name] = new QueryResultStreamProvider(
+            $body,
+            $name,
+            replay: $this->referenceCount($name) >= 2
+        );
+        return $this->openProviderQuery($name);
     }
 
     /**
-     * Returns the pre-materialisation CTE body Query if it was ever resolved,
+     * Returns the CTE body Query if it was ever resolved,
      * or null otherwise. Used by {@see QueryBuildingVisitor} to attach CTE
      * definitions to the outer Query so toString preserves the original
      * `WITH` shape.
@@ -168,9 +159,9 @@ final class CteRegistry
      * (mirroring how {@see \FQL\Query\Provider::fromFileQuery()} prepares Query
      * instances).
      */
-    private function openMaterialisedQuery(string $name): Interface\Query
+    private function openProviderQuery(string $name): Interface\Query
     {
-        return $this->materialized[$name]->query()->from(Interface\Query::FROM_ALL);
+        return $this->providers[$name]->query()->from(Interface\Query::FROM_ALL);
     }
 
     private function guardCycle(string $name): void
