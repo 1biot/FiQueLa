@@ -9,10 +9,13 @@
 ### Changed
 
 - **REGEXP takes only `/pattern/flags` as delimited.** Any pattern that started and ended with
-  the same character other than a letter or digit was read as delimited, so `REGEXP ",r,"`
-  matched "New York" (the pattern `r`) and `REGEXP "#price#"` matched "price". Only slashes
-  delimit now (`/^h/i`, as before); any other pattern is put in slashes, and a slash in it
-  that is not escaped yet is escaped (`a/b` matches "a/b").
+  the same character was read as delimited by it. With a letter or digit at both ends PCRE
+  refused the delimiter and the pattern matched nothing without an error: `REGEXP "sales"`
+  did not match "sales report", and `NOT REGEXP "sales"` returned every row. With any other
+  character it matched too much: `REGEXP ",r,"` matched "New York" (the pattern `r`) and
+  `REGEXP "#price#"` matched "price". Only slashes delimit now (`/^h/i`, as before); any
+  other pattern is put in slashes, and a slash in it that is not escaped yet is escaped
+  (`a/b` matches "a/b").
 - **REGEXP and NOT REGEXP throw for a pattern they cannot use.** A pattern that is not valid
   (`(abc`) or that PCRE cannot finish (the backtracking limit) was no match, so NOT REGEXP
   returned every row. They throw `InvalidArgumentException` naming the pattern and PCRE's
