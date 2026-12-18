@@ -227,19 +227,35 @@ enum Operator: string
         return (bool) preg_match('/' . $pattern . '/i', $left);
     }
 
+    /**
+     * A pattern in slashes with flags after them (`/^abc/i`) is taken as it is; any other
+     * pattern is put in slashes. A pattern that is not valid, or that PCRE cannot finish
+     * (its backtracking limit), throws: it is neither a match nor a mismatch.
+     *
+     * @throws InvalidArgumentException
+     */
     private function evaluateRegexp(mixed $left, mixed $right): bool
     {
         if (!is_string($left) || !is_string($right)) {
             return false;
         }
 
-        $pattern = preg_match('/^(.).+\1[imsxuADSUXJu]*$/', $right) === 1
+        $pattern = preg_match('~^/.*/[imsxuADSUXJn]*$~s', $right) === 1 && strlen($right) > 2
             ? $right
-            : '/' . str_replace('/', '\/', $right) . '/';
+            // A slash not escaped yet is escaped; one after a backslash already is.
+            : '/' . preg_replace('~(?<!\\\\)((?:\\\\\\\\)*)/~', '$1\\/', $right) . '/';
 
+        error_clear_last();
         $result = @preg_match($pattern, $left);
-        if ($result === false) {
-            return false;
+        if ($result === false || preg_last_error() !== PREG_NO_ERROR) {
+            $error = error_get_last();
+            throw new InvalidArgumentException(sprintf(
+                'REGEXP pattern "%s" cannot be used: %s',
+                $right,
+                $error !== null && str_starts_with($error['message'], 'preg_match()')
+                    ? preg_replace('~^preg_match\(\): ~', '', $error['message'])
+                    : preg_last_error_msg()
+            ));
         }
 
         return $result === 1;

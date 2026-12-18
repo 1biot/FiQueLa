@@ -12,12 +12,13 @@ use FQL\Query\FileQuery;
  * PHP as possible. Encoding, delimiter, enclosure and BOM emission are all
  * controlled via FileQuery parameters.
  *
- * Rows are formatted into memory and written to the file with `fwrite()` in parts of
- * about 64 KB and the rest on {@see close()}. A part not written whole, as on a full
- * disk, throws {@see Exception\UnableOpenFileException}, and so does every later write
- * and the close (the file is incomplete); {@see close()} closes the file either way. A
- * nested value that cannot be written as JSON throws
- * {@see Exception\UnexpectedValueException}.
+ * The header has the columns of every row, in the order they first appear, so the rows
+ * are kept aside ({@see RowSpool}) and written on {@see close()}: formatted into memory
+ * and written to the file with `fwrite()` in parts of about 64 KB. A part not written
+ * whole, as on a full disk, throws {@see Exception\UnableOpenFileException} (the file is
+ * incomplete); {@see close()} closes the file either way. A nested value that cannot be
+ * written as JSON throws {@see Exception\UnexpectedValueException} from {@see write()}.
+ * A boolean is written as `true` or `false` (`fputcsv()` writes `false` as an empty field).
  */
 class CsvWriter implements Writer
 {
@@ -35,13 +36,12 @@ class CsvWriter implements Writer
 
     private int $rows = 0;
 
+    private readonly RowSpool $spool;
+
     private readonly string $delimiter;
     private readonly string $enclosure;
     private readonly ?string $targetEncoding;
     private readonly bool $emitBom;
-
-    /** @var string[]|null */
-    private ?array $headers = null;
 
     /**
      * @throws Exception\UnableOpenFileException
@@ -71,6 +71,7 @@ class CsvWriter implements Writer
             );
         }
         $this->handle = $handle;
+        $this->spool = new RowSpool();
         $this->buffer = fopen('php://memory', 'w+') ?: throw new Exception\UnableOpenFileException(
             'Unable to open a memory buffer for the CSV rows.'
         );
@@ -84,7 +85,7 @@ class CsvWriter implements Writer
     /**
      * @param array<int|string, mixed> $row
      * @throws Exception\UnexpectedValueException when a nested value cannot be written as JSON
-     * @throws Exception\UnableOpenFileException when the CSV is not written to the file whole
+     * @throws Exception\UnableOpenFileException when the writer is closed or the row cannot be kept
      */
     public function write(array $row): void
     {
@@ -97,45 +98,37 @@ class CsvWriter implements Writer
             throw new Exception\UnableOpenFileException($this->failure);
         }
         $this->rows++;
-
-        $ordered = [];
-        foreach ($this->headers ?? array_map('strval', array_keys($row)) as $header) {
-            $value = $row[$header] ?? null;
-            if (is_scalar($value) || $value === null) {
-                $ordered[] = $value;
-                continue;
-            }
-            $json = json_encode($value, JSON_UNESCAPED_UNICODE);
-            if ($json === false) {
-                throw new Exception\UnexpectedValueException(sprintf(
-                    'Cannot write row %d as CSV: the value of "%s" cannot be written as JSON: %s',
-                    $this->rows,
-                    $header,
-                    json_last_error_msg()
-                ));
-            }
-            $ordered[] = $json;
-        }
-
-        $headers = $this->headers;
-        if ($headers === null) {
-            // An integer key (a CSV read with useHeader: "0") is the header "0", "1", …
-            $headers = array_map('strval', array_keys($row));
-            $this->headers = $headers;
-            $this->writeRow($headers);
-        }
-
-        $this->writeRow($ordered);
-        if (ftell($this->buffer) >= self::WRITE_SIZE) {
-            $this->writeBuffer(sprintf('at row %d', $this->rows));
-        }
+        $this->spool->add($row, $this->cell(...));
     }
 
     /**
-     * Writes the rest and closes the file; the file is closed also when the rest cannot
-     * be written. A second call does nothing.
+     * @throws Exception\UnexpectedValueException
+     */
+    private function cell(mixed $value, string $header): string|int|float|null
+    {
+        if (is_bool($value)) {
+            return $value ? 'true' : 'false';
+        }
+        if (is_scalar($value) || $value === null) {
+            return $value;
+        }
+        $json = json_encode($value, JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            throw new Exception\UnexpectedValueException(sprintf(
+                'Cannot write row %d as CSV: the value of "%s" cannot be written as JSON: %s',
+                $this->rows,
+                $header,
+                json_last_error_msg()
+            ));
+        }
+        return $json;
+    }
+
+    /**
+     * Writes the header and the rows and closes the file; the file is closed also when
+     * they cannot be written. A second call does nothing.
      *
-     * @throws Exception\UnableOpenFileException when the rest is not written whole
+     * @throws Exception\UnableOpenFileException when the CSV is not written whole
      */
     public function close(): void
     {
@@ -144,8 +137,20 @@ class CsvWriter implements Writer
             return;
         }
         try {
+            if ($this->spool->count() > 0) {
+                $this->writeRow($this->spool->headers());
+            }
+            $row = 0;
+            foreach ($this->spool->rows() as $cells) {
+                $row++;
+                $this->writeRow($cells);
+                if (ftell($this->buffer) >= self::WRITE_SIZE) {
+                    $this->writeBuffer(sprintf('at row %d', $row));
+                }
+            }
             $this->writeBuffer('at the end of the file');
         } finally {
+            $this->spool->close();
             fclose($handle);
             fclose($this->buffer);
             $this->handle = null;

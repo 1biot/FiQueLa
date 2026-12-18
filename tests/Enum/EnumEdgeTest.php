@@ -6,6 +6,7 @@ use FQL\Enum\Format;
 use FQL\Enum\Fulltext;
 use FQL\Enum\Operator;
 use FQL\Enum\Type;
+use FQL\Exception\InvalidArgumentException;
 use FQL\Exception\InvalidFormatException;
 use PHPUnit\Framework\TestCase;
 
@@ -254,6 +255,70 @@ class EnumEdgeTest extends TestCase
     {
         $this->assertTrue(Operator::NOT_REGEXP->evaluate('hello', '/^X/'));
         $this->assertFalse(Operator::NOT_REGEXP->evaluate('hello', '/^h/'));
+    }
+
+    public function testOperatorRegexpTakesFlagsAfterSlashes(): void
+    {
+        $this->assertTrue(Operator::REGEXP->evaluate('HELLO', '/^h/i'));
+        $this->assertFalse(Operator::REGEXP->evaluate('HELLO', '/^h/'));
+    }
+
+    public function testOperatorRegexpReadsOtherCharactersAsThePattern(): void
+    {
+        // ",r," used to be read as the pattern "r" between comma delimiters.
+        $this->assertFalse(Operator::REGEXP->evaluate('New York', ',r,'));
+        $this->assertTrue(Operator::REGEXP->evaluate('a,r,b', ',r,'));
+        $this->assertFalse(Operator::REGEXP->evaluate('price', '#price#'));
+        $this->assertTrue(Operator::REGEXP->evaluate('#price#', '#price#'));
+    }
+
+    public function testOperatorRegexpWithTheSameLetterAtBothEndsIsThePattern(): void
+    {
+        // "sales" used to be read as "ale" between "s" delimiters, which PCRE refuses,
+        // so it matched nothing and NOT REGEXP matched every row.
+        $this->assertTrue(Operator::REGEXP->evaluate('sales report', 'sales'));
+        $this->assertTrue(Operator::REGEXP->evaluate('abca', '^abca$'));
+        $this->assertTrue(Operator::REGEXP->evaluate('abca', 'abca'));
+        $this->assertFalse(Operator::REGEXP->evaluate('bc', 'abca'));
+        $this->assertFalse(Operator::NOT_REGEXP->evaluate('sales report', 'sales'));
+        $this->assertTrue(Operator::NOT_REGEXP->evaluate('marketing', 'sales'));
+    }
+
+    public function testOperatorRegexpEscapesSlashesInThePattern(): void
+    {
+        $this->assertTrue(Operator::REGEXP->evaluate('a/b', 'a/b'));
+        $this->assertTrue(Operator::REGEXP->evaluate('a/b', 'a\/b'));
+        $this->assertTrue(Operator::REGEXP->evaluate('a\/b', 'a\\\\/b'));
+        $this->assertFalse(Operator::REGEXP->evaluate('ab', 'a/b'));
+    }
+
+    public function testOperatorRegexpWithAnInvalidPatternThrows(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('REGEXP pattern "(abc" cannot be used');
+        Operator::REGEXP->evaluate('abc', '(abc');
+    }
+
+    public function testOperatorNotRegexpWithAnInvalidPatternThrowsInsteadOfMatching(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Operator::NOT_REGEXP->evaluate('abc', '[a-');
+    }
+
+    public function testOperatorRegexpThatHitsTheBacktrackingLimitThrows(): void
+    {
+        $limit = ini_get('pcre.backtrack_limit');
+        $jit = ini_get('pcre.jit');
+        ini_set('pcre.backtrack_limit', '100');
+        ini_set('pcre.jit', '0');
+        try {
+            $this->expectException(InvalidArgumentException::class);
+            $this->expectExceptionMessage('Backtrack limit exhausted');
+            Operator::REGEXP->evaluate(str_repeat('a', 40) . 'b', '^(a+)+$');
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $limit);
+            ini_set('pcre.jit', (string) $jit);
+        }
     }
 
     // --- Fulltext ---------------------------------------------------------

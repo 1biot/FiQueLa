@@ -8,17 +8,22 @@ use FQL\Interface\Writer;
 use FQL\Query\FileQuery;
 use FQL\Utils\FileQueryPathValidator;
 use OpenSpout\Common\Entity\Cell;
+use OpenSpout\Common\Entity\Cell\StringCell;
 use OpenSpout\Common\Entity\Row;
 use OpenSpout\Common\Entity\Style\Style;
 use OpenSpout\Writer\ODS\Writer as OdsFileWriter;
 use OpenSpout\Writer\XLSX\Writer as XlsxFileWriter;
 
+/**
+ * The header has the columns of every row, in the order they first appear, so the rows are
+ * kept aside ({@see RowSpool}) and given to OpenSpout on {@see close()}. Text is written as
+ * text: a value starting with `=` is not a formula.
+ */
 abstract class AbstractSpreadsheetWriter implements Writer
 {
     protected XlsxFileWriter|OdsFileWriter $writer;
 
-    /** @var string[]|null */
-    private ?array $headers = null;
+    private readonly RowSpool $spool;
     private bool $initialized = false;
     private string $sheetName;
     private int $startColumnIndex;
@@ -30,6 +35,7 @@ abstract class AbstractSpreadsheetWriter implements Writer
         [$this->sheetName, $startCell] = $this->parseQuery($this->fileQuery->query);
         [$this->startColumnIndex, $this->startRow] = $this->parseCellReference($startCell);
 
+        $this->spool = new RowSpool();
         $this->writer = $this->createWriter();
         $this->writer->openToFile($this->fileQuery->file ?? 'php://memory');
 
@@ -46,11 +52,8 @@ abstract class AbstractSpreadsheetWriter implements Writer
     public function write(array $row): void
     {
         $this->rows++;
-        // An integer key (a CSV read with useHeader: "0") is the text header "0", "1", …
-        $headers = $this->headers ?? array_map('strval', array_keys($row));
-        $ordered = [];
-        foreach ($headers as $header) {
-            if ($this->headers === null && !mb_check_encoding($header, 'UTF-8')) {
+        $this->spool->add($row, function (mixed $value, string $header, bool $new): string|int|float|bool|null {
+            if ($new && !mb_check_encoding($header, 'UTF-8')) {
                 throw new UnexpectedValueException(sprintf(
                     'Cannot write row %d to the spreadsheet: the column name "%s" is not valid UTF-8; '
                         . 'read the source with its encoding',
@@ -58,20 +61,8 @@ abstract class AbstractSpreadsheetWriter implements Writer
                     mb_convert_encoding($header, 'UTF-8', 'UTF-8')
                 ));
             }
-            $ordered[] = $this->cellValue($row[$header] ?? null, $header);
-        }
-
-        if (!$this->initialized) {
-            $this->initializeStartPosition();
-            $this->initialized = true;
-        }
-        if ($this->headers === null) {
-            $this->headers = $headers;
-            $headerStyle = new Style();
-            $this->writer->addRow($this->buildRow($this->headers, $headerStyle->setFontBold()));
-        }
-
-        $this->writer->addRow($this->buildRow($ordered));
+            return $this->cellValue($value, $header);
+        });
     }
 
     /**
@@ -109,6 +100,17 @@ abstract class AbstractSpreadsheetWriter implements Writer
         if (!$this->initialized) {
             $this->initializeStartPosition();
             $this->initialized = true;
+            try {
+                if ($this->spool->count() > 0) {
+                    $headerStyle = new Style();
+                    $this->writer->addRow($this->buildRow($this->spool->headers(), $headerStyle->setFontBold()));
+                }
+                foreach ($this->spool->rows() as $cells) {
+                    $this->writer->addRow($this->buildRow($cells));
+                }
+            } finally {
+                $this->spool->close();
+            }
         }
 
         $this->writer->close();
@@ -164,7 +166,8 @@ abstract class AbstractSpreadsheetWriter implements Writer
         }
 
         foreach ($values as $value) {
-            $cells[] = Cell::fromValue($value);
+            // Cell::fromValue() makes a formula of text that starts with "=".
+            $cells[] = is_string($value) ? new StringCell($value, null) : Cell::fromValue($value);
         }
 
         return new Row($cells, $style);
