@@ -7,6 +7,7 @@ use FQL\Interface;
 use FQL\Query\Query;
 use FQL\Results\ExplainCollector;
 use FQL\Results\InMemory;
+use FQL\Results\MemoryTracker;
 use FQL\Results\ResultsProvider;
 use FQL\Results\Stream;
 
@@ -106,14 +107,18 @@ final class QueryResultStreamProvider extends AbstractStream
      * Measures the body when it runs: EXPLAIN ANALYZE calls this before the outer
      * query reads anything, then takes the measured phases from {@see explainRows()}.
      */
-    public function startAnalyze(): void
+    public function startAnalyze(?MemoryTracker $tracker = null): void
     {
         if ($this->results !== null || $this->collector !== null) {
             return;
         }
         $this->collector = new ExplainCollector();
+        if ($tracker !== null) {
+            // Shared with the outer query, so memory is charged once.
+            $this->collector->setTracker($tracker);
+        }
         foreach ($this->nestedProviders() as $nested) {
-            $nested->startAnalyze();
+            $nested->startAnalyze($tracker);
         }
     }
 

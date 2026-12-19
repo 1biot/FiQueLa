@@ -18,6 +18,69 @@ class ExplainCollector
     /** @var array<int, float> */
     private array $accumulatedTime = [];
 
+    /** Charges memory to the phases; without one, memory is not measured (null). */
+    private ?MemoryTracker $tracker = null;
+
+    /** @var array<int, MemoryCell> memory of each phase, by index */
+    private array $memory = [];
+
+    /**
+     * Measures memory with the tracker that the query and everything it runs share.
+     *
+     * @internal
+     */
+    public function setTracker(MemoryTracker $tracker): void
+    {
+        $this->tracker = $tracker;
+    }
+
+    /**
+     * @internal
+     */
+    public function tracker(): ?MemoryTracker
+    {
+        return $this->tracker;
+    }
+
+    /**
+     * The phase starts its own work: memory the peak grows by from now on is its.
+     *
+     * @internal
+     */
+    public function enterMemory(int $index): void
+    {
+        $this->tracker?->enter($this->memoryCell($index));
+    }
+
+    /**
+     * The phase hands a row on, or finished.
+     *
+     * @internal
+     */
+    public function leaveMemory(int $index): void
+    {
+        $this->tracker?->leave($this->memoryCell($index));
+    }
+
+    /**
+     * Gives the phase memory measured before it was added (a phase whose row
+     * comes after the work it measures, such as a UNION or INTO).
+     *
+     * @internal
+     */
+    public function attachMemory(int $index, MemoryCell $cell): void
+    {
+        $this->memory[$index] = $cell;
+    }
+
+    /**
+     * @internal
+     */
+    public function memoryCell(int $index): MemoryCell
+    {
+        return $this->memory[$index] ??= new MemoryCell();
+    }
+
     public function addPhase(string $phase, string $note, bool $hasInput): int
     {
         $this->rows[] = [
@@ -64,7 +127,6 @@ class ExplainCollector
         if (isset($this->timers[$index])) {
             $elapsed = (microtime(true) - $this->timers[$index]) * 1000;
             $this->rows[$index]['time_ms'] = (float) $this->rows[$index]['time_ms'] + $elapsed;
-            $this->rows[$index]['mem_peak_kb'] = round(memory_get_peak_usage() / 1024, 1);
             unset($this->timers[$index]);
         }
     }
@@ -74,14 +136,21 @@ class ExplainCollector
         $this->rows[$index]['time_ms'] = (float) $this->rows[$index]['time_ms'] + $ms;
     }
 
+    /**
+     * @deprecated Memory is charged by the {@see MemoryTracker} while a phase runs
+     *             ({@see enterMemory()}); this only marks the phase as measured.
+     */
     public function recordMemPeak(int $index): void
     {
-        $this->rows[$index]['mem_peak_kb'] = round(memory_get_peak_usage() / 1024, 1);
+        if ($this->tracker !== null) {
+            $this->memoryCell($index)->measured = true;
+        }
     }
 
     public function startAccumulator(int $index): void
     {
         $this->accumulatedTime[$index] = microtime(true);
+        $this->enterMemory($index);
     }
 
     public function stopAccumulator(int $index): void
@@ -89,8 +158,8 @@ class ExplainCollector
         if (isset($this->accumulatedTime[$index])) {
             $elapsed = (microtime(true) - $this->accumulatedTime[$index]) * 1000;
             $this->rows[$index]['time_ms'] = (float) $this->rows[$index]['time_ms'] + $elapsed;
-            $this->rows[$index]['mem_peak_kb'] = round(memory_get_peak_usage() / 1024, 1);
             unset($this->accumulatedTime[$index]);
+            $this->leaveMemory($index);
         }
     }
 
@@ -121,6 +190,12 @@ class ExplainCollector
             if ($row['time_ms'] !== null) {
                 $this->rows[$index]['time_ms'] = round((float) $row['time_ms'], 3);
             }
+
+            // How much the memory peak grew while this phase ran, in KiB (null if
+            // it never ran, or memory was not measured).
+            $this->rows[$index]['mem_peak_kb'] = isset($this->memory[$index])
+                ? $this->memory[$index]->kilobytes()
+                : null;
         }
 
         return $this->rows;

@@ -299,11 +299,13 @@ ORDER BY revenue DESC
 ```
 | phase  | rows_in | rows_out | time_ms  | duration_pct | mem_peak_kb |
 |--------|---------|----------|----------|--------------|-------------|
-| stream | null    | 178 362  | 4 230.1  | 61%          | 14 231.5    |
-| where  | 178 362 | 95 110   | 1 840.3  | 27%          | 14 231.5    |
-| group  | 95 110  | 42       | 810.5    | 12%          | 18 540.2    |
-| sort   | 42      | 42       | 2.1      | <1%          | 18 540.2    |
+| stream | null    | 178 362  | 4 230.1  | 61%          | 15.2        |
+| where  | 178 362 | 95 110   | 1 840.3  | 27%          | 0.4         |
+| group  | 95 110  | 42       | 810.5    | 12%          | 38.6        |
+| sort   | 42      | 42       | 2.1      | <1%          | 0.6         |
 ```
+
+`mem_peak_kb` is how much each phase raised the query's memory peak, in KiB. A phase that hands each row on shows about 0; a phase that collects rows — ORDER BY, JOIN, GROUP BY, a CTE kept in memory, UNION — shows what it collected, and the values add up to the query's peak. It is measured from the memory in use when the query starts: EXPLAIN ANALYZE resets PHP's peak (`memory_reset_peak_usage()`), so neither an earlier peak of the process nor memory the caller holds counts. That reset is process-wide: after EXPLAIN ANALYZE, `memory_get_peak_usage()` starts from the query. A phase that reuses memory an earlier phase already freed does not raise the peak again and shows less than it allocated. Plain EXPLAIN measures nothing (`null`) and leaves the peak alone.
 
 A query that reads a CTE shows the CTE's body first, each phase named `<cte>.<phase>`, and its `stream` (or `join`) says how it got the rows: `streamed`, `in memory: JOIN, ORDER BY`, or `collected once, replayed` for a CTE read more than once.
 

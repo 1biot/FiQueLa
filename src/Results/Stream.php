@@ -228,11 +228,14 @@ class Stream extends ResultsProvider implements Aggregable
             return array_merge($this->cteExplainRows(), $this->explainOwnPlan());
         }
 
-        // ANALYZE: set collector, run the stream, collect metrics
+        // ANALYZE: set collector, run the stream, collect metrics. The tracker resets
+        // PHP's memory peak and measures from the memory in use now (see MemoryTracker).
+        $tracker = new MemoryTracker();
         foreach ($this->cteProviders() as $provider) {
-            $provider->startAnalyze();
+            $provider->startAnalyze($tracker);
         }
         $this->collector = new ExplainCollector();
+        $this->collector->setTracker($tracker);
         if ($this->hasInto()) {
             $into = $this->getInto();
             if ($into !== null) {
@@ -429,23 +432,30 @@ class Stream extends ResultsProvider implements Aggregable
         $phaseFileQuery = $fileQuery->withFile($tempFile);
         $startedAt = microtime(true);
         $writeException = null;
+        $memory = new MemoryCell();
+        $tracker = $this->collector->tracker();
 
         try {
+            // The rows are read inside the write; their phases enter on top of INTO.
+            $tracker?->enter($memory);
             parent::into($phaseFileQuery);
         } catch (\Throwable $e) {
             $writeException = $e;
         } finally {
+            $tracker?->leave($memory);
             $intoIdx = $this->collector->addPhase(
                 'into',
                 sprintf('write to %s', $targetFileQuery),
                 true
             );
+            if ($tracker !== null) {
+                $this->collector->attachMemory($intoIdx, $memory);
+            }
 
             $elapsedMs = (microtime(true) - $startedAt) * 1000;
             $this->collector->addTime($intoIdx, $elapsedMs);
             $this->collector->setIncrementIn($intoIdx, $this->getLastIntoWriteCount());
             $this->collector->setIncrementOut($intoIdx, $this->getLastIntoWriteCount());
-            $this->collector->recordMemPeak($intoIdx);
 
             if (file_exists($tempFile)) {
                 unlink($tempFile);
@@ -493,7 +503,8 @@ class Stream extends ResultsProvider implements Aggregable
         assert($this->collector !== null);
         $this->collector->startTimer($streamIdx);
 
-        foreach ($this->wrapWithFromAlias($this->stream->getStreamGenerator($streamSource)) as $item) {
+        $source = $this->wrapWithFromAlias($this->stream->getStreamGenerator($streamSource));
+        foreach ($this->measureMemory($source, $streamIdx) as $item) {
             $this->collector->incrementOut($streamIdx);
             yield $item;
         }
@@ -676,7 +687,7 @@ class Stream extends ResultsProvider implements Aggregable
             }
         })();
 
-        foreach ($this->applyJoin($countedInput, $index) as $item) {
+        foreach ($this->measureMemory($this->applyJoin($countedInput, $index), $joinIdx) as $item) {
             $this->collector->incrementOut($joinIdx);
             yield $item;
         }
@@ -1114,37 +1125,47 @@ class Stream extends ResultsProvider implements Aggregable
                 $lastUnion = $index + 1;
             }
         }
-        yield from $emit($stream, $lastUnion > 0, null);
+        // Memory of a UNION — its branch's rows, the set of rows seen so far — goes to
+        // the branch's summary row; the rows of the query's own set go to the first one.
+        $tracker = $c?->tracker();
+        $cells = [];
+        foreach ($this->unions as $index => $union) {
+            $cells[$index] = new MemoryCell();
+        }
+        $main = $emit($stream, $lastUnion > 0, null);
+        yield from $lastUnion > 0 && $tracker !== null ? $this->measureMemory($main, null, $cells[0]) : $main;
 
         $unionCount = count($this->unions);
         foreach ($this->unions as $index => $union) {
             $prefix = $unionCount === 1 ? 'union' : 'union_' . ($index + 1);
             $unionStart = $c !== null ? microtime(true) : null;
-            $unionRowsIn = 0;
-            $unionRowsOut = 0;
-
-            $unionResult = $union['query']->execute();
-
-            // Pass collector with prefix to union subquery for sub-phase instrumentation
-            if ($c !== null && $unionResult instanceof self) {
-                $unionResult->setCollector($c, $prefix);
-            }
-
+            $counts = ['in' => 0, 'out' => 0];
             $deduplicate = $index + 1 <= $lastUnion;
-            foreach ($unionResult as $row) {
-                $unionRowsIn++;
-                if (!$deduplicate) {
-                    $unionRowsOut++;
-                    yield $row;
-                    continue;
+
+            $branch = (function () use ($union, $c, $prefix, $deduplicate, &$seen, &$counts): \Generator {
+                $unionResult = $union['query']->execute();
+
+                // Pass collector with prefix to union subquery for sub-phase instrumentation
+                if ($c !== null && $unionResult instanceof self) {
+                    $unionResult->setCollector($c, $prefix);
                 }
-                $hash = md5(serialize($row));
-                if (!isset($seen[$hash])) {
-                    $seen[$hash] = true;
-                    $unionRowsOut++;
-                    yield $row;
+
+                foreach ($unionResult as $row) {
+                    $counts['in']++;
+                    if (!$deduplicate) {
+                        $counts['out']++;
+                        yield $row;
+                        continue;
+                    }
+                    $hash = md5(serialize($row));
+                    if (!isset($seen[$hash])) {
+                        $seen[$hash] = true;
+                        $counts['out']++;
+                        yield $row;
+                    }
                 }
-            }
+            })();
+            yield from $tracker !== null ? $this->measureMemory($branch, null, $cells[$index]) : $branch;
 
             // Add summary row AFTER sub-phases so it appears last
             if ($c !== null) {
@@ -1153,13 +1174,50 @@ class Stream extends ResultsProvider implements Aggregable
                     $elapsed = (microtime(true) - $unionStart) * 1000;
                     $c->addTime($summaryIdx, $elapsed);
                 }
-                for ($i = 0; $i < $unionRowsIn; $i++) {
-                    $c->incrementIn($summaryIdx);
+                $c->setIncrementIn($summaryIdx, $counts['in']);
+                $c->setIncrementOut($summaryIdx, $counts['out']);
+                if ($tracker !== null) {
+                    $c->attachMemory($summaryIdx, $cells[$index]);
                 }
-                for ($i = 0; $i < $unionRowsOut; $i++) {
-                    $c->incrementOut($summaryIdx);
-                }
-                $c->recordMemPeak($summaryIdx);
+            }
+        }
+    }
+
+    /**
+     * Charges the memory the peak grows by while `$inner` works — between pulling
+     * a row and handing it on — to the phase (by index, or the given cell). Phases
+     * before it enter on top while it pulls, so their memory stays theirs.
+     *
+     * @template T
+     * @param \Traversable<T> $inner
+     * @return \Generator<T>
+     */
+    private function measureMemory(\Traversable $inner, ?int $index, ?MemoryCell $cell = null): \Generator
+    {
+        $tracker = $this->collector?->tracker();
+        if ($tracker === null || ($index === null && $cell === null)) {
+            yield from $inner;
+            return;
+        }
+        $cell ??= $this->collector?->memoryCell((int) $index);
+        if ($cell === null) {
+            yield from $inner;
+            return;
+        }
+
+        $running = true;
+        $tracker->enter($cell);
+        try {
+            foreach ($inner as $row) {
+                $tracker->leave($cell);
+                $running = false;
+                yield $row;
+                $tracker->enter($cell);
+                $running = true;
+            }
+        } finally {
+            if ($running) {
+                $tracker->leave($cell);
             }
         }
     }
@@ -1870,11 +1928,10 @@ class Stream extends ResultsProvider implements Aggregable
         // the whole stream just to throw most of it away. A bounded heap keeps
         // memory at O(offset + limit) instead of O(N). OFFSET-only queries have
         // no upper bound and fall back to the full in-memory sort.
-        if ($this->limit !== null) {
-            yield from $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx, $skip);
-        } else {
-            yield from $this->applyFullSort($iterator, $sortIdx, $skip);
-        }
+        $sorted = $this->limit !== null
+            ? $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx, $skip)
+            : $this->applyFullSort($iterator, $sortIdx, $skip);
+        yield from $this->measureMemory($sorted, $sortIdx);
 
         if ($c !== null && $sortIdx !== null) {
             $c->stopTimer($sortIdx);
@@ -2201,7 +2258,7 @@ class Stream extends ResultsProvider implements Aggregable
             $c->startTimer($limitIdx);
         }
 
-        foreach ($data as $item) {
+        foreach ($this->measureMemory($data, $limitIdx) as $item) {
             if ($c !== null && $limitIdx !== null) {
                 $c->incrementIn($limitIdx);
             }

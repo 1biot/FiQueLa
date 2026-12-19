@@ -6,6 +6,12 @@ use FQL\Exception;
 use FQL\Interface;
 
 /**
+ * One row of EXPLAIN / EXPLAIN ANALYZE. With ANALYZE, `mem_peak_kb` is how much the
+ * phase raised the query's memory peak, in KiB (0.1), never negative; it is measured
+ * from the memory in use when the query started, so neither an earlier peak of the
+ * process nor memory the caller holds counts, and it is null for a phase that never
+ * ran and in a plain EXPLAIN. The values add up to the query's peak above its start.
+ *
  * @phpstan-type ExplainResultArray array{
  *      phase: string,
  *      rows_in: int|null,

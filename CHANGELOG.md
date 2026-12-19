@@ -17,6 +17,21 @@
 
 ### Changed
 
+- **`mem_peak_kb` in EXPLAIN ANALYZE is the memory of the phase, not of the process.** It was
+  `memory_get_peak_usage()` of the whole PHP process when the phase ended, so it included
+  everything the host already held (a long-running worker with 50 MB of other data reported
+  ~56 000 KB for a query that added ~26 KB) and any peak from before the query (a 200 MB
+  string freed long ago showed in every phase), and every streamed phase showed the same
+  number. It is now how much the phase raised the query's memory peak, in KiB, never
+  negative: a streamed phase shows about 0, a phase that collects rows (ORDER BY, JOIN,
+  GROUP BY, a CTE kept in memory, UNION) shows what it collected, and the values add up to
+  the query's peak above its start. EXPLAIN ANALYZE calls `memory_reset_peak_usage()` when
+  it starts and measures from the memory in use then. **That reset is process-wide:** after
+  EXPLAIN ANALYZE the host's own `memory_get_peak_usage()` starts from the query, not from
+  its earlier peak. A phase that reuses memory an earlier phase freed does not raise the peak
+  again, so it shows less than it allocated. Plain EXPLAIN is unchanged: memory stays `null`
+  and the peak is not reset. `ExplainCollector::recordMemPeak()` is deprecated and only
+  marks a phase as measured.
 - **A CTE read once by a JOIN goes through its provider, as in FROM.** It was put into the
   JOIN as the CTE's own query, so EXPLAIN could not find it. With one reference the provider
   streams it as before.
