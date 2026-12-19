@@ -22,6 +22,7 @@ use FQL\Sql\Ast\Node\CommonTableExpressionNode;
 use FQL\Sql\Ast\Node\JoinClauseNode;
 use FQL\Sql\Ast\Node\SelectFieldNode;
 use FQL\Sql\Ast\Node\SelectStatementNode;
+use FQL\Sql\Ast\Node\UnionClauseNode;
 use FQL\Sql\Parser\ParseException;
 use FQL\Sql\Provider;
 use FQL\Sql\Runtime\ExpressionEvaluator;
@@ -110,7 +111,7 @@ final class QueryBuildingVisitor
 
             // Attach each referenced CTE definition to the outer Query so its
             // __toString() renders the original `WITH name AS (...) ...` shape
-            // rather than the post-materialisation `FROM results(memory)` form.
+            // rather than a generic `FROM results(...)` form.
             // Unreferenced CTEs are skipped (they have no resolved body and
             // wouldn't appear in the original FQL run anyway).
             if ($registry !== null) {
@@ -204,7 +205,7 @@ final class QueryBuildingVisitor
             });
         }
 
-        foreach ($ast->unions as $union) {
+        foreach ($this->flattenUnions($ast->unions) as $union) {
             $this->at($union, function () use ($query, $union): void {
                 $rhs = $this->build($union->query);
                 $union->all ? $query->unionAll($rhs) : $query->union($rhs);
@@ -212,6 +213,34 @@ final class QueryBuildingVisitor
         }
 
         return $query;
+    }
+
+    /**
+     * The parser reads `A UNION ALL B UNION C` right-recursively: the statement after
+     * a UNION takes the UNIONs that follow it, so the AST is `A UNION ALL (B UNION C)`.
+     * Set operations apply left to right — `(A UNION ALL B) UNION C`, as the fluent
+     * `->unionAll()->union()` chain builds it — so the chain is flattened into one
+     * list of branches on the outer Query, which deduplicates them in that order.
+     *
+     * A branch that opens its own WITH keeps the UNIONs after it, since they may
+     * read its CTEs.
+     *
+     * @param UnionClauseNode[] $unions
+     * @return UnionClauseNode[]
+     */
+    private function flattenUnions(array $unions): array
+    {
+        $flat = [];
+        foreach ($unions as $union) {
+            $branch = $union->query;
+            if ($branch->unions === [] || $branch->commonTables !== []) {
+                $flat[] = $union;
+                continue;
+            }
+            $flat[] = new UnionClauseNode($branch->withUnions([]), $union->all, $union->position, $union->span);
+            array_push($flat, ...$this->flattenUnions($branch->unions));
+        }
+        return $flat;
     }
 
     /**
@@ -241,9 +270,10 @@ final class QueryBuildingVisitor
             );
             throw $span !== null ? $exception->attachSpan($span) : $exception;
         }
-        // FROM position must materialise CTE references — the outer SELECT/WHERE/etc
-        // are merged into the returned Query, and an inline CTE body would leave its
-        // own SELECT fields on the same instance (collision risk).
+        // FROM position needs a fresh Query over a CTE reference — the outer
+        // SELECT/WHERE/etc are merged into the returned Query, and an inline CTE body
+        // would leave its own SELECT fields on the same instance (collision risk).
+        // The fresh Query reads the CTE lazily, so nothing is buffered here.
         $from = $ast->from;
         return $this->at($from, function () use ($from): Interface\Query {
             $query = $this->resolveSource($from->source, fromContext: true);
@@ -268,7 +298,7 @@ final class QueryBuildingVisitor
      *                          clause-merging from the outer statement (FROM
      *                          position). False for JOIN/UNION consumption where
      *                          the Query is treated opaquely. Controls the CTE
-     *                          inline-vs-materialise strategy.
+     *                          inline-vs-provider strategy.
      *
      * @throws Exception\InvalidFormatException
      * @throws Exception\FileNotFoundException
@@ -395,8 +425,8 @@ final class QueryBuildingVisitor
     private function applyJoin(Interface\Query $query, JoinClauseNode $join): void
     {
         // JOIN consumes the source Query opaquely (no clause-merging), so single-
-        // reference CTEs can be resolved inline without materialisation. Multi-
-        // reference CTEs still materialise — the registry decides per refCount.
+        // reference CTEs can be resolved inline. Multi-reference CTEs share one
+        // lazy provider — the registry decides per refCount.
         $joinSource = $this->resolveSource($join->source, fromContext: false);
 
         match ($join->type) {

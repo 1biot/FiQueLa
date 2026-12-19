@@ -966,8 +966,17 @@ class Stream extends ResultsProvider implements Aggregable
             }
         };
 
-        $hasAnyUnion = !empty(array_filter($this->unions, fn($u) => $u['type'] === 'UNION'));
-        yield from $emit($stream, $hasAnyUnion, null);
+        // Set operations apply left to right: `A UNION ALL B UNION C` is
+        // `(A UNION ALL B) UNION C`, so a UNION removes the duplicates of every
+        // branch before it, too. Every branch up to the last UNION is deduplicated
+        // against one shared set; the UNION ALL branches after it are not.
+        $lastUnion = 0;
+        foreach ($this->unions as $index => $union) {
+            if ($union['type'] === 'UNION') {
+                $lastUnion = $index + 1;
+            }
+        }
+        yield from $emit($stream, $lastUnion > 0, null);
 
         $unionCount = count($this->unions);
         foreach ($this->unions as $index => $union) {
@@ -983,7 +992,7 @@ class Stream extends ResultsProvider implements Aggregable
                 $unionResult->setCollector($c, $prefix);
             }
 
-            $deduplicate = $union['type'] === 'UNION';
+            $deduplicate = $index + 1 <= $lastUnion;
             foreach ($unionResult as $row) {
                 $unionRowsIn++;
                 if (!$deduplicate) {

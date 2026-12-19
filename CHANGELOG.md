@@ -1,5 +1,42 @@
 # Changelog
 
+## [3.13.0]
+
+> A CTE read from `FROM` streams instead of being read into memory while the query is
+> built, and a CTE referenced more than once runs once; a UNION after a UNION ALL removes
+> the duplicates of every branch before it, and an FQL string chains UNIONs left to right.
+
+### Changed
+
+- **A CTE read from `FROM` streams.** `WITH c AS (SELECT ...) SELECT ... FROM c` read every
+  row of `c` into an array while the query was built, even when nothing needed them all:
+  50 000 CSV rows took about 23 MB before the first row came out. The body of a CTE runs
+  now only when the outer query reads it (new internal `Stream\QueryResultStreamProvider`).
+  A body without `JOIN` or `ORDER BY` streams its rows from the source file; a body with
+  them returns the in-memory result it builds anyway, kept serialized and shared by every
+  reference to the CTE, instead of a second copy as arrays. A CTE referenced more than
+  once (`SELECT ... FROM c UNION ALL SELECT ... FROM c`, a self-join) runs once: its rows are
+  collected by `InMemory::fromRows()` — serialized, in memory up to 8 MB and in a temporary
+  file past it — and every reference replays them instead of parsing the file again (over
+  100 000 CSV rows the two-reference UNION ALL took 9.6 MB instead of 49.8 MB and about 10 %
+  longer). An error while a CTE body reads its rows (a row a function cannot take, say)
+  comes when the outer query is read, not when it is built; a missing file or a bad query
+  still fails the build.
+
+### Fixed
+
+- **A UNION after a UNION ALL kept the duplicates of the branches before it.**
+  `A UNION ALL B UNION C` is `(A UNION ALL B) UNION C` in SQL, so the UNION removes every
+  duplicate of A, B and C; FiQueLa removed only the rows of C that A had already given, and
+  `SELECT name ... UNION ALL SELECT name ... UNION SELECT name ...` over the same two users
+  returned 4 rows instead of 2. Every branch up to the last UNION is deduplicated now; the
+  UNION ALL branches after it are appended as they are (`A UNION B UNION ALL C` keeps the
+  rows of C). An FQL string chained them from the right as well — the statement after a
+  UNION took the UNIONs that followed it, `A UNION ALL (B UNION C)` — so it could differ
+  from the same chain built with `->unionAll()->union()`. It is read left to right now,
+  the same as the fluent chain; a branch that opens its own `WITH` keeps the UNIONs after
+  it, which may read its CTEs.
+
 ## [3.12.0]
 
 > CSV, XLSX and ODS exports have every column of the rows, not only those of the first row;
