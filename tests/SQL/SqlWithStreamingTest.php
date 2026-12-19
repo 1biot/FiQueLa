@@ -279,7 +279,7 @@ class SqlWithStreamingTest extends TestCase
         $this->assertSame(['John Doe', 'John Doe 3', 'John Doe 4'], array_column($rows, 'name'));
     }
 
-    public function testCteJoinedOnceIsInlined(): void
+    public function testCteJoinedOnceReadsThroughItsProvider(): void
     {
         $query = $this->build(
             'WITH spent AS (SELECT user_id, total_price FROM xml(%s).orders.order WHERE total_price > 150) '
@@ -293,12 +293,13 @@ class SqlWithStreamingTest extends TestCase
         $rows = iterator_to_array($result->fetchAll(), false);
 
         $this->assertInstanceOf(InMemory::class, $result);
-        // A single JOIN reference gets the CTE body itself — no provider in between.
+        // A JOIN reads a CTE through its provider too, so EXPLAIN can show the body;
+        // with one reference the provider streams it.
         $joins = (new \ReflectionProperty(Query::class, 'joins'))->getValue($query);
         $this->assertIsArray($joins);
         $joined = $joins[0]['table'] ?? null;
         $this->assertInstanceOf(Query::class, $joined);
-        $this->assertNotInstanceOf(QueryResultStreamProvider::class, $this->sourceOf($joined));
+        $this->assertInstanceOf(Stream::class, $this->bodyResultOf($this->sourceOf($joined)));
         $this->assertSame(['John Doe', 'John Doe 2', 'John Doe 2', 'John Doe 2'], array_column($rows, 'name'));
     }
 

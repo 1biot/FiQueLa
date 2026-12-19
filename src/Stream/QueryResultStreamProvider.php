@@ -4,8 +4,11 @@ namespace FQL\Stream;
 
 use FQL\Exception;
 use FQL\Interface;
+use FQL\Query\Query;
+use FQL\Results\ExplainCollector;
 use FQL\Results\InMemory;
 use FQL\Results\ResultsProvider;
+use FQL\Results\Stream;
 
 /**
  * Lazy stream over the result of another Query — the source of a Query that
@@ -27,11 +30,19 @@ use FQL\Results\ResultsProvider;
  * The optional `$sourceLabel` names the stream in {@see provideSource()}, so
  * {@see \FQL\Query\Query::__toString()} renders `FROM <cte name>`.
  *
+ * EXPLAIN shows the body as a block of its own ({@see explainRows()}): its plan,
+ * or — after {@see startAnalyze()} — the phases measured while the outer query
+ * read it.
+ *
  * @phpstan-import-type StreamProviderArrayIterator from ArrayStreamProvider
+ * @phpstan-import-type ExplainResultArray from \FQL\Traits\Explain
  */
 final class QueryResultStreamProvider extends AbstractStream
 {
     private ?ResultsProvider $results = null;
+
+    /** Set by {@see startAnalyze()}: the body runs with it and fills it. */
+    private ?ExplainCollector $collector = null;
 
     public function __construct(
         private readonly Interface\Query $source,
@@ -91,14 +102,85 @@ final class QueryResultStreamProvider extends AbstractStream
         return $this->sourceLabel ?? 'results(query)';
     }
 
+    /**
+     * Measures the body when it runs: EXPLAIN ANALYZE calls this before the outer
+     * query reads anything, then takes the measured phases from {@see explainRows()}.
+     */
+    public function startAnalyze(): void
+    {
+        if ($this->results !== null || $this->collector !== null) {
+            return;
+        }
+        $this->collector = new ExplainCollector();
+        foreach ($this->nestedProviders() as $nested) {
+            $nested->startAnalyze();
+        }
+    }
+
+    /**
+     * The body's EXPLAIN rows: measured ones after {@see startAnalyze()} and a run,
+     * its plan otherwise.
+     *
+     * @return array<int, ExplainResultArray>
+     */
+    public function explainRows(): array
+    {
+        if ($this->collector !== null) {
+            return $this->collector->finalize();
+        }
+        return $this->bodyResult()?->explainOwnPlan() ?? [];
+    }
+
+    /**
+     * How the outer query gets the rows: streamed, kept in memory by the body
+     * itself (JOIN, ORDER BY) or collected once and replayed.
+     */
+    public function strategy(): string
+    {
+        $body = $this->bodyResult();
+        if ($this->replay) {
+            return 'collected once, replayed';
+        }
+        if ($body !== null && ($body->hasJoin() || $body->isSortable())) {
+            $why = array_keys(array_filter(['JOIN' => $body->hasJoin(), 'ORDER BY' => $body->isSortable()]));
+            return 'in memory: ' . implode(', ', $why);
+        }
+        return 'streamed';
+    }
+
+    /**
+     * CTEs the body itself reads (`WITH a AS (...), b AS (SELECT ... FROM a)`).
+     *
+     * @return QueryResultStreamProvider[]
+     */
+    public function nestedProviders(): array
+    {
+        return $this->bodyResult()?->cteProviders() ?? [];
+    }
+
+    private function bodyResult(): ?Stream
+    {
+        return $this->source instanceof Query ? $this->source->createResult() : null;
+    }
+
     private function results(): ResultsProvider
     {
-        if ($this->results === null) {
-            $results = $this->source->execute();
-            $this->results = $this->replay && !$results instanceof InMemory
-                ? InMemory::fromRows($results->getIterator())
-                : $results;
+        if ($this->results !== null) {
+            return $this->results;
         }
+
+        $body = $this->collector !== null ? $this->bodyResult() : null;
+        if ($body !== null && $this->collector !== null) {
+            // Run the body's own pipeline so its phases land in the collector.
+            $body->setCollector($this->collector);
+            $results = $body->hasJoin() || $body->isSortable() ? InMemory::fromRows($body->getIterator()) : $body;
+        } else {
+            $results = $this->source->execute();
+        }
+
+        $this->results = $this->replay && !$results instanceof InMemory
+            ? InMemory::fromRows($results->getIterator())
+            : $results;
         return $this->results;
     }
 }

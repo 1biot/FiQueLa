@@ -22,17 +22,18 @@ use FQL\Stream\QueryResultStreamProvider;
  * file, a body with JOIN or ORDER BY returns the in-memory result it needs
  * anyway, and that result is kept for every later read.
  *
- *  - **FROM position** (`$fromPosition = true`) → a fresh Query over a
- *    {@see QueryResultStreamProvider}. The outer SELECT/WHERE/etc. are added to
- *    that fresh Query, never to the CTE body, so the body's own SELECT fields
- *    cannot collide with the outer ones.
- *  - **Referenced two or more times** (refCount ≥ 2) → one replaying provider
- *    per CTE, shared by every reference: the body runs once, its rows are kept
- *    serialized (in memory up to 8 MB, in a temporary file past it) and every
- *    reference replays them instead of parsing the source file again.
- *  - **JOIN/UNION position with a single reference** (refCount == 1) → **inline**:
- *    build the body fresh and return it directly. JOIN and UNION consume the
- *    Query opaquely (no clause-merging into it), so no collision is possible.
+ * Every reference — in FROM, a JOIN or a UNION branch — gets a fresh Query over
+ * the CTE's one provider. The outer SELECT/WHERE/etc. are added to that fresh
+ * Query, never to the CTE body, so the body's own SELECT fields cannot collide
+ * with the outer ones; and EXPLAIN finds the body through the provider and shows
+ * it as a block of its own, wherever the CTE is read.
+ *
+ *  - **Referenced once** → the provider streams the body (or replays the
+ *    in-memory result a body with JOIN or ORDER BY builds).
+ *  - **Referenced two or more times** (refCount ≥ 2) → the provider replays:
+ *    the body runs once, its rows are kept serialized (in memory up to 8 MB, in
+ *    a temporary file past it) and every reference replays them instead of
+ *    parsing the source file again.
  *
  * Lifecycle is scoped to a single `QueryBuildingVisitor::build()` invocation —
  * no global state, no thread-safety concerns.
@@ -87,21 +88,17 @@ final class CteRegistry
     }
 
     /**
-     * Resolves a CTE reference into a Query — see class doc for the
-     * inline-vs-provider decision matrix.
+     * Resolves a CTE reference into a fresh Query over the CTE's provider — see
+     * the class doc.
      *
      * @param callable(CommonTableExpressionNode): Interface\Query $builder
      *     Callback that builds the CTE body via the enclosing visitor (passing it
      *     in keeps this registry decoupled from {@see QueryBuildingVisitor}).
-     * @param bool $fromPosition
-     *     Caller-asserted requirement that the returned Query must be a fresh,
-     *     clause-mergeable instance (FROM position). Single-reference JOIN/UNION
-     *     callers pass `false` to opt into inline-without-cache.
      *
      * @throws Exception\QueryLogicException
      * @throws Exception\InvalidFormatException
      */
-    public function resolve(string $name, callable $builder, bool $fromPosition): Interface\Query
+    public function resolve(string $name, callable $builder): Interface\Query
     {
         $definition = $this->definitions[$name] ?? null;
         if ($definition === null) {
@@ -123,13 +120,6 @@ final class CteRegistry
             unset($this->resolving[$name]);
         }
         $this->resolvedBodies[$name] ??= $body;
-
-        if (!$fromPosition && $this->referenceCount($name) < 2) {
-            // Inline path: hand back the freshly-built CTE Query directly. The caller
-            // (JOIN or UNION) consumes it opaquely and never tries to merge further
-            // clauses into it.
-            return $body;
-        }
 
         // Tag the stream with the CTE name so consuming Query toString renders
         // `FROM <name>` instead of a generic source. The resulting SQL round-trips

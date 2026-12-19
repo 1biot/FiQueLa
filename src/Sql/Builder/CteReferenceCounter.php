@@ -10,7 +10,7 @@ use FQL\Sql\Ast\Node\SelectStatementNode;
 /**
  * Walks a {@see SelectStatementNode} and tallies how many times each CTE name is
  * referenced from FROM/JOIN sources (transitively via nested subqueries and UNION
- * branches). The result drives the inline-vs-provider decision in
+ * branches). The result drives the stream-vs-replay decision in
  * {@see CteRegistry}.
  *
  * Nested CTE definitions themselves are also walked, so a reference in CTE B's

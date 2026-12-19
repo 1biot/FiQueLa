@@ -79,6 +79,54 @@ class QueryResultStreamProviderTest extends TestCase
         $this->assertSame('cte', (new QueryResultStreamProvider($this->usersQuery(), 'cte'))->provideSource());
     }
 
+    public function testStrategySaysHowTheRowsAreRead(): void
+    {
+        $this->assertSame('streamed', (new QueryResultStreamProvider($this->usersQuery()))->strategy());
+        $this->assertSame(
+            'collected once, replayed',
+            (new QueryResultStreamProvider($this->usersQuery(), replay: true))->strategy()
+        );
+        $sorted = $this->usersQuery()->orderBy('id', \FQL\Enum\Sort::DESC);
+        $this->assertSame('in memory: ORDER BY', (new QueryResultStreamProvider($sorted))->strategy());
+    }
+
+    public function testExplainRowsAreThePlanUntilAnalyzed(): void
+    {
+        $provider = new QueryResultStreamProvider($this->usersQuery());
+
+        $plan = $provider->explainRows();
+        $this->assertSame(['stream', 'where'], array_column($plan, 'phase'));
+        $this->assertNull($plan[0]['rows_out']);
+        // Reading without startAnalyze() measures nothing.
+        iterator_to_array($provider->getStreamGenerator(null), false);
+        $this->assertNull($provider->explainRows()[0]['rows_out']);
+    }
+
+    public function testStartAnalyzeMeasuresTheBodyWhenItIsRead(): void
+    {
+        $provider = new QueryResultStreamProvider($this->usersQuery());
+        $provider->startAnalyze();
+        $this->assertSame([], $provider->explainRows(), 'nothing is measured before the body runs');
+
+        $rows = iterator_to_array($provider->getStreamGenerator(null), false);
+
+        $measured = $provider->explainRows();
+        $this->assertSame([3, 4], array_column($rows, 'id'));
+        $this->assertSame(['stream', 'where'], array_column($measured, 'phase'));
+        $this->assertSame(4, $measured[0]['rows_out']);
+        $this->assertSame([4, 2], [$measured[1]['rows_in'], $measured[1]['rows_out']]);
+    }
+
+    public function testStartAnalyzeAfterTheBodyRanChangesNothing(): void
+    {
+        $provider = new QueryResultStreamProvider($this->usersQuery());
+        iterator_to_array($provider->getStreamGenerator(null), false);
+
+        $provider->startAnalyze();
+
+        $this->assertNull($provider->explainRows()[0]['rows_out']);
+    }
+
     public function testOpenIsNotSupported(): void
     {
         $this->expectException(InvalidFormatException::class);

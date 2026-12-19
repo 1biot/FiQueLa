@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **EXPLAIN and EXPLAIN ANALYZE show the body of a CTE.** A query that read a CTE showed only
+  `read source <cte>`: what the body did — its JOIN, ORDER BY, WHERE, the rows it read — was
+  not in the result, and with EXPLAIN ANALYZE its time was hidden in the `stream` of the
+  query. Every CTE a query reads — from FROM, a JOIN or a UNION branch, and the CTEs those
+  read — now has a block of its own before the query, each phase named `<cte>.<phase>`
+  (`spent.stream`, `spent.join`, `spent.sort`). EXPLAIN ANALYZE measures the body during
+  the run itself, so it runs once. The `stream` (or `join`) that reads the CTE says how it
+  got the rows — `read CTE spent (in memory: JOIN, ORDER BY)`, `(streamed)` or
+  `(collected once, replayed)` — and its time no longer includes the body's, which has rows
+  of its own; `duration_pct` adds up over the query and its CTEs.
+
+### Changed
+
+- **A CTE read once by a JOIN goes through its provider, as in FROM.** It was put into the
+  JOIN as the CTE's own query, so EXPLAIN could not find it. With one reference the provider
+  streams it as before.
+
 ## [3.13.0]
 
 > A CTE read from `FROM` streams instead of being read into memory while the query is

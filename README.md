@@ -305,6 +305,29 @@ ORDER BY revenue DESC
 | sort   | 42      | 42       | 2.1      | <1%          | 18 540.2    |
 ```
 
+A query that reads a CTE shows the CTE's body first, each phase named `<cte>.<phase>`, and its `stream` (or `join`) says how it got the rows: `streamed`, `in memory: JOIN, ORDER BY`, or `collected once, replayed` for a CTE read more than once.
+
+```sql
+EXPLAIN ANALYZE
+WITH spent AS (
+    SELECT id, name, o.total_price AS price
+    FROM json(users.json).data.users
+    INNER JOIN xml(orders.xml).orders.order AS o ON id = o.user_id
+    ORDER BY price DESC
+)
+SELECT name, price FROM spent WHERE price > 150
+```
+
+```
+| phase        | rows_in | rows_out | note                                        |
+|--------------|---------|----------|---------------------------------------------|
+| spent.stream | null    | 4        | read source json(users.json).data.users     |
+| spent.join   | 4       | 5        | INNER JOIN AS o ON id = o.user_id (…)       |
+| spent.sort   | 5       | 5        | order by price desc                         |
+| stream       | null    | 5        | read CTE spent (in memory: JOIN, ORDER BY)  |
+| where        | 5       | 4        | filtered (where)                            |
+```
+
 ### HTTP Access Log Parsing
 
 Query Nginx and Apache access logs with standard FQL — filter by status code, group by path, aggregate response times.

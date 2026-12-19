@@ -127,6 +127,27 @@ class ExplainCollector
     }
 
     /**
+     * Recomputes `duration_pct` over rows put together from several collectors
+     * (a query and the CTE bodies it read), so the shares add up to 100.
+     *
+     * @param array<int, ExplainResultArray> $rows
+     * @return array<int, ExplainResultArray>
+     */
+    public static function withDurations(array $rows): array
+    {
+        $total = 0.0;
+        foreach ($rows as $row) {
+            $total += (float) ($row['time_ms'] ?? 0.0);
+        }
+        foreach ($rows as $i => $row) {
+            if ($row['time_ms'] !== null) {
+                $rows[$i]['duration_pct'] = $total > 0.0 ? round(($row['time_ms'] / $total) * 100, 3) : 0.0;
+            }
+        }
+        return $rows;
+    }
+
+    /**
      * @param string[] $joinNotes
      * @param array<int, array{type: string, query: mixed}> $unions
      * @return array<int, ExplainResultArray>

@@ -14,6 +14,7 @@ use FQL\Stream\Csv;
 use FQL\Stream\Json;
 use FQL\Stream\JsonStream;
 use FQL\Stream\Neon;
+use FQL\Stream\QueryResultStreamProvider;
 use FQL\Stream\Xml;
 use FQL\Stream\Yaml;
 use FQL\Traits;
@@ -224,32 +225,13 @@ class Stream extends ResultsProvider implements Aggregable
     public function explain(bool $analyze = false): array
     {
         if (!$analyze) {
-            $joinNotes = [];
-            foreach ($this->joins as $i => $join) {
-                $joinNotes[] = $this->getJoinNote($join, $i);
-            }
-
-            $collector = new ExplainCollector();
-            return $collector->buildPlan(
-                streamNote: $this->getStreamNote(),
-                hasJoin: $this->hasJoin(),
-                joinNotes: $joinNotes,
-                hasWhere: $this->hasWhereConditions(),
-                whereNote: $this->getWhereNote(),
-                isGroupable: $this->isGroupable(),
-                groupNote: $this->getGroupNote(),
-                hasHaving: $this->hasHavingConditions(),
-                havingNote: $this->getHavingNote(),
-                isSortable: $this->isSortable(),
-                sortNote: $this->getSortNote(),
-                isLimitable: $this->isLimitable(),
-                limitNote: $this->getLimitNote($this->isLimitAppliedInStream()),
-                unions: $this->unions,
-                into: $this->getInto()
-            );
+            return array_merge($this->cteExplainRows(), $this->explainOwnPlan());
         }
 
         // ANALYZE: set collector, run the stream, collect metrics
+        foreach ($this->cteProviders() as $provider) {
+            $provider->startAnalyze();
+        }
         $this->collector = new ExplainCollector();
         if ($this->hasInto()) {
             $into = $this->getInto();
@@ -263,7 +245,156 @@ class Stream extends ResultsProvider implements Aggregable
         }
 
         assert($this->collector !== null);
-        return $this->collector->finalize();
+        return ExplainCollector::withDurations(
+            $this->excludeCteTime(array_merge($this->cteExplainRows(), $this->collector->finalize()))
+        );
+    }
+
+    /**
+     * Every CTE this query reads — from FROM, a JOIN or a UNION branch, and the
+     * CTEs those read — each once, a CTE before the ones that read it.
+     *
+     * @internal
+     * @return QueryResultStreamProvider[]
+     */
+    public function cteProviders(): array
+    {
+        $direct = [];
+        if ($this->stream instanceof QueryResultStreamProvider) {
+            $direct[] = $this->stream;
+        }
+        $children = [];
+        foreach ($this->joins as $join) {
+            $children[] = $join['table'];
+        }
+        foreach ($this->unions as $union) {
+            $children[] = $union['query'];
+        }
+
+        $providers = [];
+        foreach ($children as $child) {
+            if ($child instanceof \FQL\Query\Query) {
+                foreach ($child->createResult()->cteProviders() as $provider) {
+                    $providers[spl_object_id($provider)] = $provider;
+                }
+            }
+        }
+        foreach ($direct as $provider) {
+            foreach ($provider->nestedProviders() as $nested) {
+                $providers[spl_object_id($nested)] = $nested;
+            }
+            $providers[spl_object_id($provider)] = $provider;
+        }
+        return array_values($providers);
+    }
+
+    /**
+     * The plan of this query alone, without the blocks of the CTEs it reads.
+     *
+     * @internal
+     * @return array<int, ExplainResultArray>
+     */
+    public function explainOwnPlan(): array
+    {
+        $joinNotes = [];
+        foreach ($this->joins as $i => $join) {
+            $joinNotes[] = $this->getJoinNote($join, $i);
+        }
+
+        return (new ExplainCollector())->buildPlan(
+            streamNote: $this->getStreamNote(),
+            hasJoin: $this->hasJoin(),
+            joinNotes: $joinNotes,
+            hasWhere: $this->hasWhereConditions(),
+            whereNote: $this->getWhereNote(),
+            isGroupable: $this->isGroupable(),
+            groupNote: $this->getGroupNote(),
+            hasHaving: $this->hasHavingConditions(),
+            havingNote: $this->getHavingNote(),
+            isSortable: $this->isSortable(),
+            sortNote: $this->getSortNote(),
+            isLimitable: $this->isLimitable(),
+            limitNote: $this->getLimitNote($this->isLimitAppliedInStream()),
+            unions: $this->unions,
+            into: $this->getInto()
+        );
+    }
+
+    /**
+     * The CTE this query reads from FROM, if any.
+     *
+     * @internal
+     */
+    public function readsCte(): ?QueryResultStreamProvider
+    {
+        return $this->stream instanceof QueryResultStreamProvider ? $this->stream : null;
+    }
+
+    /**
+     * The EXPLAIN rows of every CTE body this query reads, each phase named
+     * `<cte>.<phase>`.
+     *
+     * @return array<int, ExplainResultArray>
+     */
+    private function cteExplainRows(): array
+    {
+        $rows = [];
+        foreach ($this->cteProviders() as $provider) {
+            foreach ($provider->explainRows() as $row) {
+                $row['phase'] = $provider->provideSource() . '.' . $row['phase'];
+                $rows[] = $row;
+            }
+        }
+        return $rows;
+    }
+
+    /**
+     * A row that reads a CTE — its `stream`, or a `join` of it — measured the CTE
+     * body too, since the body runs while it is read. Its own time is what is left
+     * without the body's phases, which have rows of their own. Of several rows that
+     * read one CTE only the first ran the body (the others replay it); that is the
+     * one with the longest time. CTEs come before the ones that read them, so a CTE
+     * read by another CTE is taken out of that one first.
+     *
+     * @param array<int, ExplainResultArray> $rows
+     * @return array<int, ExplainResultArray>
+     */
+    private function excludeCteTime(array $rows): array
+    {
+        $ctes = [];
+        foreach ($rows as $row) {
+            $dot = strpos($row['phase'], '.');
+            if ($dot !== false) {
+                $ctes[substr($row['phase'], 0, $dot)] = true;
+            }
+        }
+
+        foreach (array_keys($ctes) as $cte) {
+            $bodyTime = 0.0;
+            $reader = null;
+            foreach ($rows as $i => $row) {
+                if (str_starts_with($row['phase'], $cte . '.')) {
+                    $bodyTime += (float) ($row['time_ms'] ?? 0.0);
+                    continue;
+                }
+                if (
+                    $row['time_ms'] !== null && $this->noteReadsCte($row['note'], $cte)
+                    && ($reader === null || $row['time_ms'] > $rows[$reader]['time_ms'])
+                ) {
+                    $reader = $i;
+                }
+            }
+            if ($reader !== null) {
+                $rows[$reader]['time_ms'] = round(max(0.0, (float) $rows[$reader]['time_ms'] - $bodyTime), 3);
+            }
+        }
+        return $rows;
+    }
+
+    private function noteReadsCte(string $note, string $cte): bool
+    {
+        return str_starts_with($note, sprintf('read CTE %s (', $cte))
+            || str_contains($note, sprintf('(CTE %s, ', $cte));
     }
 
     /**
@@ -415,6 +546,10 @@ class Stream extends ResultsProvider implements Aggregable
 
     private function getStreamNote(): string
     {
+        if ($this->stream instanceof QueryResultStreamProvider) {
+            return sprintf('read CTE %s (%s)', $this->stream->provideSource(), $this->stream->strategy());
+        }
+
         $source = $this->stream->provideSource();
         if ($this->from === Query::SELECT_ALL || $this->from === '') {
             return sprintf('read source %s', $source);
@@ -430,7 +565,10 @@ class Stream extends ResultsProvider implements Aggregable
     {
         $aliasNote = ' AS ' . $join['alias'];
         $condition = JoinCondition::render($join['condition']);
-        $source = (string) $join['table']->provideFileQuery();
+        $cte = $join['table'] instanceof \FQL\Query\Query ? $join['table']->createResult()->readsCte() : null;
+        $source = $cte !== null
+            ? sprintf('CTE %s, %s', $cte->provideSource(), $cte->strategy())
+            : (string) $join['table']->provideFileQuery();
         $note = sprintf('%s%s ON %s (%s)', $join['type']->value, $aliasNote, $condition, $source);
 
         if ($join['condition'] !== null && !$this->joinCondition($index)->hasKeys()) {
