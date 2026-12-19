@@ -410,7 +410,7 @@ class Stream extends ResultsProvider implements Aggregable
 
         $targetFileQuery = $fileQuery;
         $phaseFileQuery = $fileQuery->withFile($tempFile);
-        $startedAt = microtime(true);
+        $startedAt = MonotonicClock::seconds();
         $writeException = null;
         $cell = new PhaseCell();
         $tracker = $this->collector->tracker();
@@ -432,7 +432,7 @@ class Stream extends ResultsProvider implements Aggregable
                 $this->collector->attachCell($intoIdx, $cell);
             }
 
-            $elapsedMs = (microtime(true) - $startedAt) * 1000;
+            $elapsedMs = (MonotonicClock::seconds() - $startedAt) * 1000;
             $this->collector->addTime($intoIdx, $elapsedMs);
             $this->collector->setIncrementIn($intoIdx, $this->getLastIntoWriteCount());
             $this->collector->setIncrementOut($intoIdx, $this->getLastIntoWriteCount());
@@ -1120,7 +1120,7 @@ class Stream extends ResultsProvider implements Aggregable
         $unionCount = count($this->unions);
         foreach ($this->unions as $index => $union) {
             $prefix = $unionCount === 1 ? 'union' : 'union_' . ($index + 1);
-            $unionStart = $c !== null ? microtime(true) : null;
+            $unionStart = $c !== null ? MonotonicClock::seconds() : null;
             $unionRowsIn = 0;
             $unionRowsOut = 0;
             $deduplicate = $index + 1 <= $lastUnion;
@@ -1171,7 +1171,7 @@ class Stream extends ResultsProvider implements Aggregable
             // Add summary row AFTER sub-phases so it appears last
             $summaryIdx = $c->addPhase($prefix, $union['type'], true);
             if ($unionStart !== null) {
-                $c->addTime($summaryIdx, (microtime(true) - $unionStart) * 1000);
+                $c->addTime($summaryIdx, (MonotonicClock::seconds() - $unionStart) * 1000);
             }
             $c->setIncrementIn($summaryIdx, $unionRowsIn);
             $c->setIncrementOut($summaryIdx, $unionRowsOut);

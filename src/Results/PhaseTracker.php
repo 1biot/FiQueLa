@@ -50,11 +50,11 @@ final class PhaseTracker
     private \Closure $clock;
 
     /**
-     * @param (\Closure(): float)|null $clock seconds; microtime(true) unless a test needs another
+     * @param (\Closure(): float)|null $clock seconds; {@see MonotonicClock} unless a test needs another
      */
     public function __construct(?\Closure $clock = null)
     {
-        $this->clock = $clock ?? static fn (): float => microtime(true);
+        $this->clock = $clock ?? static fn (): float => MonotonicClock::seconds();
         memory_reset_peak_usage();
         $this->lastPeak = memory_get_peak_usage();
         $this->lastTime = ($this->clock)();

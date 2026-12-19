@@ -3,6 +3,7 @@
 namespace SQL;
 
 use FQL\Interface\Query;
+use FQL\Results\MonotonicClock;
 use FQL\Sql\Provider as SqlProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -66,9 +67,9 @@ class SqlWithExplainAnalyzeTest extends TestCase
             $this->csv
         );
 
-        $started = microtime(true);
+        $started = MonotonicClock::seconds();
         $rows = $this->explain($sql);
-        $wallMs = (microtime(true) - $started) * 1000;
+        $wallMs = (MonotonicClock::seconds() - $started) * 1000;
 
         // Each phase is charged only while it is the one running, so together they
         // cannot take longer than the whole call. Times that include the phases

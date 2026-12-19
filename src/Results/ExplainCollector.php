@@ -125,13 +125,13 @@ class ExplainCollector
         if ($this->tracker !== null) {
             return;
         }
-        $this->timers[$index] = microtime(true);
+        $this->timers[$index] = MonotonicClock::seconds();
     }
 
     public function stopTimer(int $index): void
     {
         if (isset($this->timers[$index])) {
-            $elapsed = (microtime(true) - $this->timers[$index]) * 1000;
+            $elapsed = (MonotonicClock::seconds() - $this->timers[$index]) * 1000;
             $this->rows[$index]['time_ms'] = (float) $this->rows[$index]['time_ms'] + $elapsed;
             unset($this->timers[$index]);
         }
@@ -159,7 +159,7 @@ class ExplainCollector
             $this->enterPhase($index);
             return;
         }
-        $this->accumulatedTime[$index] = microtime(true);
+        $this->accumulatedTime[$index] = MonotonicClock::seconds();
     }
 
     public function stopAccumulator(int $index): void
@@ -169,7 +169,7 @@ class ExplainCollector
             return;
         }
         if (isset($this->accumulatedTime[$index])) {
-            $elapsed = (microtime(true) - $this->accumulatedTime[$index]) * 1000;
+            $elapsed = (MonotonicClock::seconds() - $this->accumulatedTime[$index]) * 1000;
             $this->rows[$index]['time_ms'] = (float) $this->rows[$index]['time_ms'] + $elapsed;
             unset($this->accumulatedTime[$index]);
         }

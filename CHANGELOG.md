@@ -26,6 +26,8 @@
   overlap, and together they take at most as long as the query. What runs outside the listed
   phases — the SELECT projection, the caller's loop — goes to the phase that pulled the row,
   or to none. `duration_pct` is each phase's share of the time of all listed phases.
+  Durations are read from the monotonic `hrtime()` instead of `microtime()`, so adjusting
+  the system clock during a run (NTP, a manual change) no longer distorts them.
 - **`mem_peak_kb` in EXPLAIN ANALYZE is the memory of the phase, not of the process.** It was
   `memory_get_peak_usage()` of the whole PHP process when the phase ended, so it included
   everything the host already held (a long-running worker with 50 MB of other data reported
