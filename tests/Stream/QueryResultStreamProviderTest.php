@@ -4,6 +4,7 @@ namespace Stream;
 
 use FQL\Exception\InvalidArgumentException;
 use FQL\Exception\InvalidFormatException;
+use FQL\Results\PhaseTracker;
 use FQL\Query\Provider;
 use FQL\Stream\QueryResultStreamProvider;
 use PHPUnit\Framework\TestCase;
@@ -90,41 +91,75 @@ class QueryResultStreamProviderTest extends TestCase
         $this->assertSame('in memory: ORDER BY', (new QueryResultStreamProvider($sorted))->strategy());
     }
 
-    public function testExplainRowsAreThePlanUntilAnalyzed(): void
+    public function testPlanRowsAreThePlanWhateverRan(): void
     {
         $provider = new QueryResultStreamProvider($this->usersQuery());
 
-        $plan = $provider->explainRows();
+        $plan = $provider->planRows();
         $this->assertSame(['stream', 'where'], array_column($plan, 'phase'));
         $this->assertNull($plan[0]['rows_out']);
-        // Reading without startAnalyze() measures nothing.
+
         iterator_to_array($provider->getStreamGenerator(null), false);
-        $this->assertNull($provider->explainRows()[0]['rows_out']);
+        $this->assertNull($provider->planRows()[0]['rows_out']);
+
+        $provider->startAnalyze(new PhaseTracker());
+        iterator_to_array($provider->getStreamGenerator(null), false);
+        $this->assertNull($provider->planRows()[0]['rows_out'], 'a plan never shows a measurement');
+        $provider->finishAnalyze();
     }
 
-    public function testStartAnalyzeMeasuresTheBodyWhenItIsRead(): void
+    public function testAnalyzeMeasuresTheBodyWhenItIsRead(): void
     {
         $provider = new QueryResultStreamProvider($this->usersQuery());
-        $provider->startAnalyze();
-        $this->assertSame([], $provider->explainRows(), 'nothing is measured before the body runs');
+        $provider->startAnalyze(new PhaseTracker());
 
         $rows = iterator_to_array($provider->getStreamGenerator(null), false);
+        $measured = $provider->finishAnalyze();
 
-        $measured = $provider->explainRows();
         $this->assertSame([3, 4], array_column($rows, 'id'));
         $this->assertSame(['stream', 'where'], array_column($measured, 'phase'));
         $this->assertSame(4, $measured[0]['rows_out']);
         $this->assertSame([4, 2], [$measured[1]['rows_in'], $measured[1]['rows_out']]);
+        $this->assertNotNull($measured[0]['mem_peak_kb']);
     }
 
-    public function testStartAnalyzeAfterTheBodyRanChangesNothing(): void
+    public function testAnalyzeThatNeverReadTheBodyMeasuresNothing(): void
     {
         $provider = new QueryResultStreamProvider($this->usersQuery());
+        $provider->startAnalyze(new PhaseTracker());
+
+        $this->assertSame([], $provider->finishAnalyze());
+    }
+
+    public function testEveryAnalyzeRunsTheBodyAgain(): void
+    {
+        $provider = new QueryResultStreamProvider($this->usersQuery(), replay: true);
+        // A normal read keeps the rows for replay...
         iterator_to_array($provider->getStreamGenerator(null), false);
 
-        $provider->startAnalyze();
+        // ...but ANALYZE runs the body under its own collector, twice in a row too.
+        foreach ([1, 2] as $run) {
+            $provider->startAnalyze(new PhaseTracker());
+            iterator_to_array($provider->getStreamGenerator(null), false);
+            $measured = $provider->finishAnalyze();
+            $this->assertSame(4, $measured[0]['rows_out'], "run $run");
+        }
 
-        $this->assertNull($provider->explainRows()[0]['rows_out']);
+        // After the run nothing of it stays: finishing again has nothing to report,
+        // and a normal read still returns the rows.
+        $this->assertSame([], $provider->finishAnalyze());
+        $this->assertSame([3, 4], array_column(iterator_to_array($provider->getStreamGenerator(null), false), 'id'));
+    }
+
+    public function testCollectProvidersVisitsEachProviderOnce(): void
+    {
+        $provider = new QueryResultStreamProvider($this->usersQuery());
+        $seen = [];
+        $found = [];
+        $provider->collectProviders($seen, $found);
+        $provider->collectProviders($seen, $found);
+
+        $this->assertSame([$provider], $found);
     }
 
     public function testOpenIsNotSupported(): void

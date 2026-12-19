@@ -7,34 +7,53 @@
 - **EXPLAIN and EXPLAIN ANALYZE show the body of a CTE.** A query that read a CTE showed only
   `read source <cte>`: what the body did — its JOIN, ORDER BY, WHERE, the rows it read — was
   not in the result, and with EXPLAIN ANALYZE its time was hidden in the `stream` of the
-  query. Every CTE a query reads — from FROM, a JOIN or a UNION branch, and the CTEs those
-  read — now has a block of its own before the query, each phase named `<cte>.<phase>`
-  (`spent.stream`, `spent.join`, `spent.sort`). EXPLAIN ANALYZE measures the body during
-  the run itself, so it runs once. The `stream` (or `join`) that reads the CTE says how it
-  got the rows — `read CTE spent (in memory: JOIN, ORDER BY)`, `(streamed)` or
-  `(collected once, replayed)` — and its time no longer includes the body's, which has rows
-  of its own; `duration_pct` adds up over the query and its CTEs.
+  query. Every CTE a query reads — from FROM, a JOIN or a UNION branch, in that order, and
+  the CTEs those read — now has a block of its own before the query, each phase named
+  `<cte>.<phase>` (`spent.stream`, `spent.join`, `spent.sort`); a CTE several others read is
+  listed once. The `stream` (or `join`) that reads the CTE says how it got the rows —
+  `read CTE spent (in memory: JOIN, ORDER BY)`, `(streamed)` or `(collected once, replayed)`.
+  EXPLAIN ANALYZE measures the body while the query reads it, so it runs once; every
+  ANALYZE runs it again, also on a `Query` that ran before, and a plain EXPLAIN is always a
+  plan. A CTE is known by what it is, not by its name, so a WITH nested in a UNION branch
+  may reuse a name and gets a block of its own.
 
 ### Changed
 
+- **`time_ms` in EXPLAIN ANALYZE is the phase's own work.** A phase was timed from its start
+  to its end, which included the phases before it that it read from (a `sort` included its
+  `stream`, a `union` its whole branch), so the times overlapped and added up to more than
+  the query took. A phase is now charged only while it is the one running: phases never
+  overlap, and together they take at most as long as the query. What runs outside the listed
+  phases — the SELECT projection, the caller's loop — goes to the phase that pulled the row,
+  or to none. `duration_pct` is each phase's share of the time of all listed phases.
 - **`mem_peak_kb` in EXPLAIN ANALYZE is the memory of the phase, not of the process.** It was
   `memory_get_peak_usage()` of the whole PHP process when the phase ended, so it included
   everything the host already held (a long-running worker with 50 MB of other data reported
   ~56 000 KB for a query that added ~26 KB) and any peak from before the query (a 200 MB
   string freed long ago showed in every phase), and every streamed phase showed the same
-  number. It is now how much the phase raised the query's memory peak, in KiB, never
-  negative: a streamed phase shows about 0, a phase that collects rows (ORDER BY, JOIN,
-  GROUP BY, a CTE kept in memory, UNION) shows what it collected, and the values add up to
-  the query's peak above its start. EXPLAIN ANALYZE calls `memory_reset_peak_usage()` when
-  it starts and measures from the memory in use then. **That reset is process-wide:** after
-  EXPLAIN ANALYZE the host's own `memory_get_peak_usage()` starts from the query, not from
-  its earlier peak. A phase that reuses memory an earlier phase freed does not raise the peak
-  again, so it shows less than it allocated. Plain EXPLAIN is unchanged: memory stays `null`
-  and the peak is not reset. `ExplainCollector::recordMemPeak()` is deprecated and only
-  marks a phase as measured.
+  number. It is now how much the phase raised the query's memory high-water mark, in KiB,
+  never negative, `null` for a phase that never ran: a streamed phase shows about 0, a phase
+  that collects rows (ORDER BY, JOIN, GROUP BY, a CTE kept in memory, UNION) shows what it
+  collected. It is a contribution to the peak, not the most the phase held on its own: a
+  phase that reuses memory an earlier phase freed does not raise the peak again, so it
+  shows less than it allocated. The values add up to the growth of the peak while phases
+  ran; growth while none ran (the caller's loop) is not shown. EXPLAIN ANALYZE calls
+  `memory_reset_peak_usage()` when it starts and measures from the memory in use then.
+  **That reset is process-wide:** after EXPLAIN ANALYZE the host's own
+  `memory_get_peak_usage()` starts from the query, and its earlier peak cannot be restored.
+  Plain EXPLAIN is unchanged: memory stays `null` and the peak is not reset.
+  `ExplainCollector::recordMemPeak()` is deprecated and does nothing.
 - **A CTE read once by a JOIN goes through its provider, as in FROM.** It was put into the
   JOIN as the CTE's own query, so EXPLAIN could not find it. With one reference the provider
   streams it as before.
+
+### Fixed
+
+- **A CTE name reused by a WITH nested in a UNION branch no longer counts as a second read
+  of the outer CTE.** References were counted by name across scopes, so the outer CTE was
+  collected and replayed although it was read once. Results were right; memory was not.
+- **EXPLAIN ANALYZE shows the phases of a UNION branch with ORDER BY or JOIN.** Such a
+  branch was collected before it could be measured, so only its `union` row was shown.
 
 ## [3.13.0]
 

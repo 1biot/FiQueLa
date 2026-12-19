@@ -7,7 +7,7 @@ use FQL\Interface;
 use FQL\Query\Query;
 use FQL\Results\ExplainCollector;
 use FQL\Results\InMemory;
-use FQL\Results\MemoryTracker;
+use FQL\Results\PhaseTracker;
 use FQL\Results\ResultsProvider;
 use FQL\Results\Stream;
 
@@ -31,9 +31,9 @@ use FQL\Results\Stream;
  * The optional `$sourceLabel` names the stream in {@see provideSource()}, so
  * {@see \FQL\Query\Query::__toString()} renders `FROM <cte name>`.
  *
- * EXPLAIN shows the body as a block of its own ({@see explainRows()}): its plan,
- * or — after {@see startAnalyze()} — the phases measured while the outer query
- * read it.
+ * EXPLAIN shows the body as a block of its own: its plan ({@see planRows()}),
+ * or with ANALYZE the phases measured while the outer query read it, between
+ * {@see startAnalyze()} and {@see finishAnalyze()}.
  *
  * @phpstan-import-type StreamProviderArrayIterator from ArrayStreamProvider
  * @phpstan-import-type ExplainResultArray from \FQL\Traits\Explain
@@ -104,35 +104,39 @@ final class QueryResultStreamProvider extends AbstractStream
     }
 
     /**
-     * Measures the body when it runs: EXPLAIN ANALYZE calls this before the outer
-     * query reads anything, then takes the measured phases from {@see explainRows()}.
+     * Starts measuring the body for one EXPLAIN ANALYZE run: the body runs again
+     * under a collector of this run, whatever ran before, so a result kept from an
+     * earlier run is dropped. {@see finishAnalyze()} ends it.
      */
-    public function startAnalyze(?MemoryTracker $tracker = null): void
+    public function startAnalyze(PhaseTracker $tracker): void
     {
-        if ($this->results !== null || $this->collector !== null) {
-            return;
-        }
+        $this->results = null;
         $this->collector = new ExplainCollector();
-        if ($tracker !== null) {
-            // Shared with the outer query, so memory is charged once.
-            $this->collector->setTracker($tracker);
-        }
-        foreach ($this->nestedProviders() as $nested) {
-            $nested->startAnalyze($tracker);
-        }
+        $this->collector->setTracker($tracker);
     }
 
     /**
-     * The body's EXPLAIN rows: measured ones after {@see startAnalyze()} and a run,
-     * its plan otherwise.
+     * Ends the run {@see startAnalyze()} began and returns the phases the body ran
+     * in it — none if the run never read it. The measured result is dropped, so
+     * no later run reads rows, or carries a collector, from this one.
      *
      * @return array<int, ExplainResultArray>
      */
-    public function explainRows(): array
+    public function finishAnalyze(): array
     {
-        if ($this->collector !== null) {
-            return $this->collector->finalize();
-        }
+        $rows = $this->collector?->finalize() ?? [];
+        $this->collector = null;
+        $this->results = null;
+        return $rows;
+    }
+
+    /**
+     * The body's plan, with no measurements.
+     *
+     * @return array<int, ExplainResultArray>
+     */
+    public function planRows(): array
+    {
         return $this->bodyResult()?->explainOwnPlan() ?? [];
     }
 
@@ -154,13 +158,20 @@ final class QueryResultStreamProvider extends AbstractStream
     }
 
     /**
-     * CTEs the body itself reads (`WITH a AS (...), b AS (SELECT ... FROM a)`).
+     * Adds the CTEs the body reads (`WITH a AS (...), b AS (SELECT ... FROM a)`)
+     * and then this one to `$found`, unless `$seen` has it already.
      *
-     * @return QueryResultStreamProvider[]
+     * @param array<int, true> $seen providers visited, by object id
+     * @param QueryResultStreamProvider[] $found
      */
-    public function nestedProviders(): array
+    public function collectProviders(array &$seen, array &$found): void
     {
-        return $this->bodyResult()?->cteProviders() ?? [];
+        if (isset($seen[spl_object_id($this)])) {
+            return;
+        }
+        $seen[spl_object_id($this)] = true;
+        $this->bodyResult()?->collectCteProviders($seen, $found);
+        $found[] = $this;
     }
 
     private function bodyResult(): ?Stream

@@ -224,71 +224,93 @@ class Stream extends ResultsProvider implements Aggregable
      */
     public function explain(bool $analyze = false): array
     {
+        $providers = $this->cteProviders();
         if (!$analyze) {
-            return array_merge($this->cteExplainRows(), $this->explainOwnPlan());
+            // A plan: nothing runs and nothing is measured, whatever ran before.
+            return array_merge($this->cteBlocks($providers, null), $this->explainOwnPlan());
         }
 
-        // ANALYZE: set collector, run the stream, collect metrics. The tracker resets
-        // PHP's memory peak and measures from the memory in use now (see MemoryTracker).
-        $tracker = new MemoryTracker();
-        foreach ($this->cteProviders() as $provider) {
+        // ANALYZE: one tracker for the query and every CTE body, JOINed table and
+        // UNION branch it runs. It resets PHP's memory peak and measures from the
+        // memory in use now (see PhaseTracker). Each run measures afresh: a CTE body
+        // runs again under this run's collector, and is detached when the run ends,
+        // also when it fails or stops early.
+        $tracker = new PhaseTracker();
+        $measured = null;
+        foreach ($providers as $provider) {
             $provider->startAnalyze($tracker);
         }
-        $this->collector = new ExplainCollector();
-        $this->collector->setTracker($tracker);
-        if ($this->hasInto()) {
-            $into = $this->getInto();
-            if ($into !== null) {
-                $this->into($into);
+        try {
+            $this->collector = new ExplainCollector();
+            $this->collector->setTracker($tracker);
+            if ($this->hasInto()) {
+                $into = $this->getInto();
+                if ($into !== null) {
+                    $this->into($into);
+                }
+            } else {
+                foreach ($this->buildStream() as $_) {
+                    // consume all rows so collector can gather metrics
+                }
             }
-        } else {
-            foreach ($this->buildStream() as $_) {
-                // consume all rows so collector can gather metrics
+            $own = $this->collector->finalize();
+            $measured = [];
+            foreach ($providers as $provider) {
+                $measured[spl_object_id($provider)] = $provider->finishAnalyze();
+            }
+        } finally {
+            $this->collector = null;
+            if ($measured === null) {
+                foreach ($providers as $provider) {
+                    $provider->finishAnalyze();
+                }
             }
         }
 
-        assert($this->collector !== null);
-        return ExplainCollector::withDurations(
-            $this->excludeCteTime(array_merge($this->cteExplainRows(), $this->collector->finalize()))
-        );
+        return ExplainCollector::withDurations(array_merge($this->cteBlocks($providers, $measured), $own));
     }
 
     /**
-     * Every CTE this query reads — from FROM, a JOIN or a UNION branch, and the
-     * CTEs those read — each once, a CTE before the ones that read it.
+     * Every CTE this query reads — from FROM, a JOIN or a UNION branch, in that
+     * order, and the CTEs those read — each once, a CTE before the ones that read it. A CTE is
+     * known by its provider, not its name: a WITH nested in a UNION branch may
+     * reuse a name.
      *
      * @internal
      * @return QueryResultStreamProvider[]
      */
     public function cteProviders(): array
     {
-        $direct = [];
+        $seen = [];
+        $found = [];
+        $this->collectCteProviders($seen, $found);
+        return $found;
+    }
+
+    /**
+     * Adds the CTEs this query reads to `$found`, each after the ones it reads,
+     * skipping every provider already in `$seen`, so a CTE several others read
+     * is looked into once.
+     *
+     * @internal
+     * @param array<int, true> $seen providers visited, by object id
+     * @param QueryResultStreamProvider[] $found
+     */
+    public function collectCteProviders(array &$seen, array &$found): void
+    {
         if ($this->stream instanceof QueryResultStreamProvider) {
-            $direct[] = $this->stream;
+            $this->stream->collectProviders($seen, $found);
         }
-        $children = [];
         foreach ($this->joins as $join) {
-            $children[] = $join['table'];
+            if ($join['table'] instanceof \FQL\Query\Query) {
+                $join['table']->createResult()->collectCteProviders($seen, $found);
+            }
         }
         foreach ($this->unions as $union) {
-            $children[] = $union['query'];
-        }
-
-        $providers = [];
-        foreach ($children as $child) {
-            if ($child instanceof \FQL\Query\Query) {
-                foreach ($child->createResult()->cteProviders() as $provider) {
-                    $providers[spl_object_id($provider)] = $provider;
-                }
+            if ($union['query'] instanceof \FQL\Query\Query) {
+                $union['query']->createResult()->collectCteProviders($seen, $found);
             }
         }
-        foreach ($direct as $provider) {
-            foreach ($provider->nestedProviders() as $nested) {
-                $providers[spl_object_id($nested)] = $nested;
-            }
-            $providers[spl_object_id($provider)] = $provider;
-        }
-        return array_values($providers);
     }
 
     /**
@@ -334,70 +356,28 @@ class Stream extends ResultsProvider implements Aggregable
     }
 
     /**
-     * The EXPLAIN rows of every CTE body this query reads, each phase named
-     * `<cte>.<phase>`.
+     * The block of every CTE body, each phase named `<cte>.<phase>`: what this run
+     * measured, or the body's plan (with no measurements) for a plain EXPLAIN and
+     * for a body this run never read.
      *
+     * @param QueryResultStreamProvider[] $providers
+     * @param array<int, array<int, ExplainResultArray>>|null $measured by provider object id
      * @return array<int, ExplainResultArray>
      */
-    private function cteExplainRows(): array
+    private function cteBlocks(array $providers, ?array $measured): array
     {
         $rows = [];
-        foreach ($this->cteProviders() as $provider) {
-            foreach ($provider->explainRows() as $row) {
+        foreach ($providers as $provider) {
+            $block = $measured[spl_object_id($provider)] ?? [];
+            if ($block === []) {
+                $block = $provider->planRows();
+            }
+            foreach ($block as $row) {
                 $row['phase'] = $provider->provideSource() . '.' . $row['phase'];
                 $rows[] = $row;
             }
         }
         return $rows;
-    }
-
-    /**
-     * A row that reads a CTE — its `stream`, or a `join` of it — measured the CTE
-     * body too, since the body runs while it is read. Its own time is what is left
-     * without the body's phases, which have rows of their own. Of several rows that
-     * read one CTE only the first ran the body (the others replay it); that is the
-     * one with the longest time. CTEs come before the ones that read them, so a CTE
-     * read by another CTE is taken out of that one first.
-     *
-     * @param array<int, ExplainResultArray> $rows
-     * @return array<int, ExplainResultArray>
-     */
-    private function excludeCteTime(array $rows): array
-    {
-        $ctes = [];
-        foreach ($rows as $row) {
-            $dot = strpos($row['phase'], '.');
-            if ($dot !== false) {
-                $ctes[substr($row['phase'], 0, $dot)] = true;
-            }
-        }
-
-        foreach (array_keys($ctes) as $cte) {
-            $bodyTime = 0.0;
-            $reader = null;
-            foreach ($rows as $i => $row) {
-                if (str_starts_with($row['phase'], $cte . '.')) {
-                    $bodyTime += (float) ($row['time_ms'] ?? 0.0);
-                    continue;
-                }
-                if (
-                    $row['time_ms'] !== null && $this->noteReadsCte($row['note'], $cte)
-                    && ($reader === null || $row['time_ms'] > $rows[$reader]['time_ms'])
-                ) {
-                    $reader = $i;
-                }
-            }
-            if ($reader !== null) {
-                $rows[$reader]['time_ms'] = round(max(0.0, (float) $rows[$reader]['time_ms'] - $bodyTime), 3);
-            }
-        }
-        return $rows;
-    }
-
-    private function noteReadsCte(string $note, string $cte): bool
-    {
-        return str_starts_with($note, sprintf('read CTE %s (', $cte))
-            || str_contains($note, sprintf('(CTE %s, ', $cte));
     }
 
     /**
@@ -432,24 +412,24 @@ class Stream extends ResultsProvider implements Aggregable
         $phaseFileQuery = $fileQuery->withFile($tempFile);
         $startedAt = microtime(true);
         $writeException = null;
-        $memory = new MemoryCell();
+        $cell = new PhaseCell();
         $tracker = $this->collector->tracker();
 
         try {
             // The rows are read inside the write; their phases enter on top of INTO.
-            $tracker?->enter($memory);
+            $tracker?->enter($cell);
             parent::into($phaseFileQuery);
         } catch (\Throwable $e) {
             $writeException = $e;
         } finally {
-            $tracker?->leave($memory);
+            $tracker?->leave($cell);
             $intoIdx = $this->collector->addPhase(
                 'into',
                 sprintf('write to %s', $targetFileQuery),
                 true
             );
             if ($tracker !== null) {
-                $this->collector->attachMemory($intoIdx, $memory);
+                $this->collector->attachCell($intoIdx, $cell);
             }
 
             $elapsedMs = (microtime(true) - $startedAt) * 1000;
@@ -504,7 +484,7 @@ class Stream extends ResultsProvider implements Aggregable
         $this->collector->startTimer($streamIdx);
 
         $source = $this->wrapWithFromAlias($this->stream->getStreamGenerator($streamSource));
-        foreach ($this->measureMemory($source, $streamIdx) as $item) {
+        foreach ($this->measurePhase($source, $streamIdx) as $item) {
             $this->collector->incrementOut($streamIdx);
             yield $item;
         }
@@ -687,7 +667,7 @@ class Stream extends ResultsProvider implements Aggregable
             }
         })();
 
-        foreach ($this->measureMemory($this->applyJoin($countedInput, $index), $joinIdx) as $item) {
+        foreach ($this->measurePhase($this->applyJoin($countedInput, $index), $joinIdx) as $item) {
             $this->collector->incrementOut($joinIdx);
             yield $item;
         }
@@ -1125,86 +1105,115 @@ class Stream extends ResultsProvider implements Aggregable
                 $lastUnion = $index + 1;
             }
         }
-        // Memory of a UNION — its branch's rows, the set of rows seen so far — goes to
-        // the branch's summary row; the rows of the query's own set go to the first one.
         $tracker = $c?->tracker();
-        $cells = [];
-        foreach ($this->unions as $index => $union) {
-            $cells[$index] = new MemoryCell();
+        if ($tracker === null) {
+            yield from $emit($stream, $lastUnion > 0, null);
+        } else {
+            // The work of a UNION — reading its branch, the set of rows seen so far —
+            // goes to the branch's summary row; the rows of the query's own set go to
+            // the first one.
+            $cells = array_map(static fn (): PhaseCell => new PhaseCell(), $this->unions);
+            $main = $emit($stream, $lastUnion > 0, null);
+            yield from $lastUnion > 0 ? $this->measurePhase($main, cell: $cells[0]) : $main;
         }
-        $main = $emit($stream, $lastUnion > 0, null);
-        yield from $lastUnion > 0 && $tracker !== null ? $this->measureMemory($main, null, $cells[0]) : $main;
 
         $unionCount = count($this->unions);
         foreach ($this->unions as $index => $union) {
             $prefix = $unionCount === 1 ? 'union' : 'union_' . ($index + 1);
             $unionStart = $c !== null ? microtime(true) : null;
-            $counts = ['in' => 0, 'out' => 0];
+            $unionRowsIn = 0;
+            $unionRowsOut = 0;
             $deduplicate = $index + 1 <= $lastUnion;
 
-            $branch = (function () use ($union, $c, $prefix, $deduplicate, &$seen, &$counts): \Generator {
-                $unionResult = $union['query']->execute();
-
-                // Pass collector with prefix to union subquery for sub-phase instrumentation
-                if ($c !== null && $unionResult instanceof self) {
-                    $unionResult->setCollector($c, $prefix);
-                }
-
-                foreach ($unionResult as $row) {
-                    $counts['in']++;
+            if ($c === null) {
+                foreach ($union['query']->execute() as $row) {
                     if (!$deduplicate) {
-                        $counts['out']++;
                         yield $row;
                         continue;
                     }
                     $hash = md5(serialize($row));
                     if (!isset($seen[$hash])) {
                         $seen[$hash] = true;
-                        $counts['out']++;
+                        yield $row;
+                    }
+                }
+                continue;
+            }
+
+            $branch = (function () use ($union, $c, $prefix, $deduplicate, &$seen, &$unionRowsIn, &$unionRowsOut) {
+                // A branch is run through its own pipeline, so its phases — ORDER BY and
+                // JOIN too, which execute() would collect before they could be measured —
+                // land in the collector under the branch's prefix.
+                $unionResult = $union['query'] instanceof \FQL\Query\Query
+                    ? $union['query']->createResult()
+                    : $union['query']->execute();
+                if ($unionResult instanceof self) {
+                    $unionResult->setCollector($c, $prefix);
+                }
+
+                foreach ($unionResult as $row) {
+                    $unionRowsIn++;
+                    if (!$deduplicate) {
+                        $unionRowsOut++;
+                        yield $row;
+                        continue;
+                    }
+                    $hash = md5(serialize($row));
+                    if (!isset($seen[$hash])) {
+                        $seen[$hash] = true;
+                        $unionRowsOut++;
                         yield $row;
                     }
                 }
             })();
-            yield from $tracker !== null ? $this->measureMemory($branch, null, $cells[$index]) : $branch;
+            yield from $tracker !== null ? $this->measurePhase($branch, cell: $cells[$index] ?? null) : $branch;
 
             // Add summary row AFTER sub-phases so it appears last
-            if ($c !== null) {
-                $summaryIdx = $c->addPhase($prefix, $union['type'], true);
-                if ($unionStart !== null) {
-                    $elapsed = (microtime(true) - $unionStart) * 1000;
-                    $c->addTime($summaryIdx, $elapsed);
-                }
-                $c->setIncrementIn($summaryIdx, $counts['in']);
-                $c->setIncrementOut($summaryIdx, $counts['out']);
-                if ($tracker !== null) {
-                    $c->attachMemory($summaryIdx, $cells[$index]);
-                }
+            $summaryIdx = $c->addPhase($prefix, $union['type'], true);
+            if ($unionStart !== null) {
+                $c->addTime($summaryIdx, (microtime(true) - $unionStart) * 1000);
+            }
+            $c->setIncrementIn($summaryIdx, $unionRowsIn);
+            $c->setIncrementOut($summaryIdx, $unionRowsOut);
+            if (isset($cells[$index])) {
+                $c->attachCell($summaryIdx, $cells[$index]);
             }
         }
     }
 
     /**
-     * Charges the memory the peak grows by while `$inner` works — between pulling
-     * a row and handing it on — to the phase (by index, or the given cell). Phases
-     * before it enter on top while it pulls, so their memory stays theirs.
+     * Charges the time and the memory peak growth while `$inner` works — between
+     * pulling a row and handing it on — to the phase (by index, or the given cell).
+     * Phases before it enter on top while it pulls, so what they use stays theirs.
+     * Without a tracker (EXPLAIN ANALYZE is not running) `$inner` is returned as
+     * it is, so a normal query has no extra generator.
      *
+     * @template T
+     * @param \Traversable<T> $inner
+     * @return \Traversable<T>
+     */
+    private function measurePhase(\Traversable $inner, ?int $index = null, ?PhaseCell $cell = null): \Traversable
+    {
+        $tracker = $this->collector?->tracker();
+        if ($tracker === null || $this->collector === null) {
+            return $inner;
+        }
+        if ($cell === null) {
+            if ($index === null) {
+                return $inner;
+            }
+            $cell = $this->collector->cell($index);
+        }
+        return self::measured($inner, $tracker, $cell);
+    }
+
+    /**
      * @template T
      * @param \Traversable<T> $inner
      * @return \Generator<T>
      */
-    private function measureMemory(\Traversable $inner, ?int $index, ?MemoryCell $cell = null): \Generator
+    private static function measured(\Traversable $inner, PhaseTracker $tracker, PhaseCell $cell): \Generator
     {
-        $tracker = $this->collector?->tracker();
-        if ($tracker === null || ($index === null && $cell === null)) {
-            yield from $inner;
-            return;
-        }
-        $cell ??= $this->collector?->memoryCell((int) $index);
-        if ($cell === null) {
-            yield from $inner;
-            return;
-        }
-
         $running = true;
         $tracker->enter($cell);
         try {
@@ -1931,7 +1940,7 @@ class Stream extends ResultsProvider implements Aggregable
         $sorted = $this->limit !== null
             ? $this->applyBoundedSort($iterator, $this->limit + ($this->offset ?? 0), $sortIdx, $skip)
             : $this->applyFullSort($iterator, $sortIdx, $skip);
-        yield from $this->measureMemory($sorted, $sortIdx);
+        yield from $this->measurePhase($sorted, $sortIdx);
 
         if ($c !== null && $sortIdx !== null) {
             $c->stopTimer($sortIdx);
@@ -2258,7 +2267,7 @@ class Stream extends ResultsProvider implements Aggregable
             $c->startTimer($limitIdx);
         }
 
-        foreach ($this->measureMemory($data, $limitIdx) as $item) {
+        foreach ($this->measurePhase($data, $limitIdx) as $item) {
             if ($c !== null && $limitIdx !== null) {
                 $c->incrementIn($limitIdx);
             }
