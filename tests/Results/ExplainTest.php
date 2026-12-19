@@ -261,7 +261,7 @@ class ExplainTest extends TestCase
         }
     }
 
-    public function testExplainAnalyzeHasMemPeakKb(): void
+    public function testExplainAnalyzeMemPeakKbIsNeverNegative(): void
     {
         $rows = iterator_to_array($this->products->query()
             ->select('id')
@@ -276,8 +276,10 @@ class ExplainTest extends TestCase
         foreach ($rows as $row) {
             $this->assertArrayHasKey('mem_peak_kb', $row);
             if ($row['time_ms'] !== null) {
+                // How much the phase raised the query's memory peak: 0 for a phase
+                // that collects nothing, never negative.
                 $this->assertIsFloat($row['mem_peak_kb']);
-                $this->assertGreaterThan(0, $row['mem_peak_kb']);
+                $this->assertGreaterThanOrEqual(0, $row['mem_peak_kb']);
             }
         }
     }

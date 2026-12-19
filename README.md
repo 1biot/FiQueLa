@@ -7,8 +7,8 @@
 ![Packagist Dependency Version](https://img.shields.io/packagist/dependency-v/1biot/fiquela/php)
 ![Packagist License](https://img.shields.io/packagist/l/1biot/fiquela)
 
-![Coverage](https://img.shields.io/badge/coverage-92.29%25-lightgreen)
-![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2877-lightgreen)
+![Coverage](https://img.shields.io/badge/coverage-92.27%25-lightgreen)
+![PHPUnit Tests](https://img.shields.io/badge/PHPUnit-tests%3A_2914-lightgreen)
 ![PHPStan](https://img.shields.io/badge/phpstan-level_8-lightgreen)
 
 **FiQueLa** brings SQL querying to structured files. Filter, join, group, aggregate, and export data from XML, CSV, JSON, NDJSON, YAML, NEON, XLSX, ODS, Parquet, and HTTP access logs — using familiar SQL syntax or a fluent PHP API.
@@ -299,10 +299,35 @@ ORDER BY revenue DESC
 ```
 | phase  | rows_in | rows_out | time_ms  | duration_pct | mem_peak_kb |
 |--------|---------|----------|----------|--------------|-------------|
-| stream | null    | 178 362  | 4 230.1  | 61%          | 14 231.5    |
-| where  | 178 362 | 95 110   | 1 840.3  | 27%          | 14 231.5    |
-| group  | 95 110  | 42       | 810.5    | 12%          | 18 540.2    |
-| sort   | 42      | 42       | 2.1      | <1%          | 18 540.2    |
+| stream | null    | 178 362  | 4 230.1  | 61%          | 15.2        |
+| where  | 178 362 | 95 110   | 1 840.3  | 27%          | 0.4         |
+| group  | 95 110  | 42       | 810.5    | 12%          | 38.6        |
+| sort   | 42      | 42       | 2.1      | <1%          | 0.6         |
+```
+
+`time_ms` is each phase's own work: a phase is charged only while it is the one running, so phases never overlap and `duration_pct` is its share of all of them. `mem_peak_kb` is how much each phase raised the query's memory high-water mark, in KiB. A phase that hands each row on shows about 0; a phase that collects rows — ORDER BY, JOIN, GROUP BY, a CTE kept in memory, UNION — shows what it collected. It is a contribution to the peak, not the most the phase held: a phase that reuses memory an earlier phase already freed does not raise the peak again. It is measured from the memory in use when the query starts: EXPLAIN ANALYZE resets PHP's peak (`memory_reset_peak_usage()`), so neither an earlier peak of the process nor memory the caller holds counts. That reset is process-wide: after EXPLAIN ANALYZE, `memory_get_peak_usage()` starts from the query. Plain EXPLAIN measures nothing (`null`) and leaves the peak alone.
+
+A query that reads a CTE shows the CTE's body first, each phase named `<cte>.<phase>`, and its `stream` (or `join`) says how it got the rows: `streamed`, `in memory: JOIN, ORDER BY`, or `collected once, replayed` for a CTE read more than once.
+
+```sql
+EXPLAIN ANALYZE
+WITH spent AS (
+    SELECT id, name, o.total_price AS price
+    FROM json(users.json).data.users
+    INNER JOIN xml(orders.xml).orders.order AS o ON id = o.user_id
+    ORDER BY price DESC
+)
+SELECT name, price FROM spent WHERE price > 150
+```
+
+```
+| phase        | rows_in | rows_out | note                                        |
+|--------------|---------|----------|---------------------------------------------|
+| spent.stream | null    | 4        | read source json(users.json).data.users     |
+| spent.join   | 4       | 5        | INNER JOIN AS o ON id = o.user_id (…)       |
+| spent.sort   | 5       | 5        | order by price desc                         |
+| stream       | null    | 5        | read CTE spent (in memory: JOIN, ORDER BY)  |
+| where        | 5       | 4        | filtered (where)                            |
 ```
 
 ### HTTP Access Log Parsing

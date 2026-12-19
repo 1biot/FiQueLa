@@ -197,25 +197,7 @@ class Query implements Interface\Query
             );
         }
 
-        $this->validateUnionColumns();
-
-        $streamResult = new Results\Stream(
-            $this->stream,
-            $this->distinct,
-            $this->selectedFields,
-            $this->excludedFields,
-            $this->getFrom(),
-            $this->whereConditions,
-            $this->havingConditions,
-            $this->joins,
-            $this->groupByFields,
-            $this->orderings,
-            $this->limit,
-            $this->offset,
-            $this->getInto(),
-            unions: $this->unions,
-            fromAlias: $this->getFromAlias(),
-        );
+        $streamResult = $this->createResult();
 
         if ($this->explain) {
             return new Results\InMemory($streamResult->explain($this->explainAnalyze));
@@ -232,6 +214,37 @@ class Query implements Interface\Query
             // rows from 0, so keeping them would let a later branch overwrite earlier rows.
             ? Results\InMemory::fromRows($streamResult->getIterator())
             : $streamResult;
+    }
+
+    /**
+     * Builds the result pipeline of this query without reading a row — what
+     * {@see execute()} streams or collects. Used where a caller needs the
+     * pipeline itself, such as EXPLAIN of a CTE body.
+     *
+     * @internal
+     * @throws QueryLogicException
+     */
+    public function createResult(): Results\Stream
+    {
+        $this->validateUnionColumns();
+
+        return new Results\Stream(
+            $this->stream,
+            $this->distinct,
+            $this->selectedFields,
+            $this->excludedFields,
+            $this->getFrom(),
+            $this->whereConditions,
+            $this->havingConditions,
+            $this->joins,
+            $this->groupByFields,
+            $this->orderings,
+            $this->limit,
+            $this->offset,
+            $this->getInto(),
+            unions: $this->unions,
+            fromAlias: $this->getFromAlias(),
+        );
     }
 
     public function __toString(): string

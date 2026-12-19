@@ -270,10 +270,9 @@ final class QueryBuildingVisitor
             );
             throw $span !== null ? $exception->attachSpan($span) : $exception;
         }
-        // FROM position needs a fresh Query over a CTE reference — the outer
-        // SELECT/WHERE/etc are merged into the returned Query, and an inline CTE body
-        // would leave its own SELECT fields on the same instance (collision risk).
-        // The fresh Query reads the CTE lazily, so nothing is buffered here.
+        // The outer SELECT/WHERE/etc are merged into the returned Query. A CTE
+        // reference resolves to a fresh Query that reads the CTE lazily, so nothing
+        // is buffered here and the CTE body's own fields stay out of it.
         $from = $ast->from;
         return $this->at($from, function () use ($from): Interface\Query {
             $query = $this->resolveSource($from->source, fromContext: true);
@@ -296,9 +295,9 @@ final class QueryBuildingVisitor
      *
      * @param bool $fromContext True when the resolved Query will receive further
      *                          clause-merging from the outer statement (FROM
-     *                          position). False for JOIN/UNION consumption where
-     *                          the Query is treated opaquely. Controls the CTE
-     *                          inline-vs-provider strategy.
+     *                          position). False for JOIN consumption where the
+     *                          Query is treated opaquely; only a JOIN may read a
+     *                          sub-query.
      *
      * @throws Exception\InvalidFormatException
      * @throws Exception\FileNotFoundException
@@ -315,7 +314,7 @@ final class QueryBuildingVisitor
     private function resolveSourceNode(ExpressionNode $node, bool $fromContext): Interface\Query
     {
         if ($node instanceof CteReferenceNode) {
-            return $this->resolveCteReference($node, $fromContext);
+            return $this->resolveCteReference($node);
         }
         if ($node instanceof SubQueryNode) {
             if ($fromContext) {
@@ -339,7 +338,7 @@ final class QueryBuildingVisitor
      * @throws Exception\InvalidFormatException
      * @throws Exception\FileNotFoundException
      */
-    private function resolveCteReference(CteReferenceNode $node, bool $fromContext): Interface\Query
+    private function resolveCteReference(CteReferenceNode $node): Interface\Query
     {
         // Walk the CTE scope stack from innermost outwards.
         for ($i = count($this->cteStack) - 1; $i >= 0; $i--) {
@@ -347,8 +346,7 @@ final class QueryBuildingVisitor
             if ($registry->has($node->name)) {
                 return $registry->resolve(
                     $node->name,
-                    fn (CommonTableExpressionNode $cte) => $this->build($cte->query),
-                    $fromContext
+                    fn (CommonTableExpressionNode $cte) => $this->build($cte->query)
                 );
             }
         }
@@ -424,9 +422,8 @@ final class QueryBuildingVisitor
      */
     private function applyJoin(Interface\Query $query, JoinClauseNode $join): void
     {
-        // JOIN consumes the source Query opaquely (no clause-merging), so single-
-        // reference CTEs can be resolved inline. Multi-reference CTEs share one
-        // lazy provider — the registry decides per refCount.
+        // JOIN consumes the source Query opaquely (no clause-merging); a CTE here
+        // reads through its provider, as in FROM.
         $joinSource = $this->resolveSource($join->source, fromContext: false);
 
         match ($join->type) {
