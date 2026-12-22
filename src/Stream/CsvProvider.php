@@ -4,6 +4,7 @@ namespace FQL\Stream;
 
 use FQL\Exception;
 use FQL\Query\FileQuery;
+use FQL\Utils\HeaderNames;
 
 /**
  * @phpstan-import-type StreamProviderArrayIterator from ArrayStreamProvider
@@ -94,7 +95,7 @@ abstract class CsvProvider extends AbstractStream
                 }
 
                 if ($this->useHeader && $headers === null) {
-                    $headers = array_map(static fn ($v): string => (string) $v, $row);
+                    $headers = HeaderNames::unique(array_map(static fn ($v): string => (string) $v, $row));
                     $headerCount = count($headers);
                     continue;
                 }

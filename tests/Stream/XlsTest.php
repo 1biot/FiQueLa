@@ -141,6 +141,24 @@ class XlsTest extends TestCase
         }
     }
 
+    public function testRepeatedHeaderNamesKeepEveryColumn(): void
+    {
+        $path = sys_get_temp_dir() . '/fiquela-xls-dup-' . uniqid() . '.xlsx';
+        $writer = new Writer();
+        $writer->openToFile($path);
+        $writer->addRow(new Row([Cell::fromValue('id'), Cell::fromValue('name'), Cell::fromValue('name')]));
+        $writer->addRow(new Row([Cell::fromValue(1), Cell::fromValue('Alice'), Cell::fromValue('Smith')]));
+        $writer->close();
+
+        try {
+            $rows = iterator_to_array(Xls::open($path)->getStreamGenerator(null), false);
+            $this->assertSame(['id', 'name', 'name_2'], array_keys($rows[0]));
+            $this->assertSame(['Alice', 'Smith'], [$rows[0]['name'], $rows[0]['name_2']]);
+        } finally {
+            unlink($path);
+        }
+    }
+
     private function createSpreadsheet(string $path): void
     {
         $writer = new Writer();
