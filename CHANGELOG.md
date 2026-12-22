@@ -1,6 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [3.14.1]
+
+### Fixed
+
+- **A header that repeats a name keeps every column.** CSV, XLSX and ODS rows are keyed by
+  the header, so in `id,name,name` the second `name` overwrote the first and its values were
+  lost without an error – common in spreadsheet exports. A later occurrence of a name now gets
+  the lowest free suffix: `name_2`, `name_3`… (`a,a,a_2` reads as `a`, `a_3`, `a_2`; a name
+  written in the file is never renamed). Headers without a repeated name are unchanged.
+
+## [3.14.0]
 
 ### Added
 

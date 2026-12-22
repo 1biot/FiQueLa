@@ -40,6 +40,17 @@ class CsvNativeTest extends TestCase
         $this->assertSame(['id' => '2', 'name' => 'Bob', 'price' => '20'], $rows[1]);
     }
 
+    public function testRepeatedHeaderNamesKeepEveryColumn(): void
+    {
+        file_put_contents($this->tmp, "id,name,name,price,price\n1,Alice,Smith,10,12\n");
+        $csv = Csv::openWithDelimiter($this->tmp);
+        $rows = iterator_to_array($csv->getStreamGenerator(null), false);
+        $this->assertSame(
+            ['id' => '1', 'name' => 'Alice', 'name_2' => 'Smith', 'price' => '10', 'price_2' => '12'],
+            $rows[0]
+        );
+    }
+
     public function testCustomDelimiter(): void
     {
         file_put_contents($this->tmp, "id;name;price\n1;Alice;10\n");

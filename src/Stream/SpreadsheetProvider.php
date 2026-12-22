@@ -6,6 +6,7 @@ use FQL\Enum;
 use FQL\Exception;
 use FQL\Interface;
 use FQL\Query\FileQuery;
+use FQL\Utils\HeaderNames;
 use OpenSpout\Reader\ReaderInterface;
 
 abstract class SpreadsheetProvider extends AbstractStream
@@ -125,6 +126,7 @@ abstract class SpreadsheetProvider extends AbstractStream
                         }
                     }
 
+                    $headers = HeaderNames::unique($headers);
                     $headerCount = count($headers);
                     continue;
                 }
